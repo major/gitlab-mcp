@@ -8,7 +8,7 @@ An MCP server for GitLab developer workflows.
 
 - Install `uv` and Python 3.15 or newer.
 - See [Authentication 🔐](#authentication-) for token options and scopes.
-- Export `GITLAB_TOKEN` in your shell before starting your client. `GITLAB_URL` is optional and defaults to `https://gitlab.com`.
+- By default, export `GITLAB_TOKEN` before starting your client. Linux users can instead select the keyring option below. `GITLAB_URL` defaults to `https://gitlab.com`.
 
 ```sh
 export GITLAB_TOKEN="<your-gitlab-access-token>"
@@ -47,7 +47,20 @@ For personal interactive use, a personal access token is recommended. Choose the
 
 Use `read_api` for read-only tools, including REST and GraphQL queries. Use `api` only when you need write tools for comments, edits, approvals, or merges. Scopes cannot exceed the permissions of the user or bot. See [GitLab token scopes](https://docs.gitlab.com/security/tokens/access_token_scopes/) for details. Project and group token availability depends on your GitLab tier and instance policy. All supported token types use the same `GITLAB_TOKEN` environment variable.
 
-The server does not use OAuth or browser sign-in, and it does not automatically read `glab` credentials. SSH keys, deploy tokens, and CI job tokens are not supported for its REST and GraphQL authentication. Use a password or secret manager to inject the token as an exported environment variable before launching the client. Keep literal tokens out of checked-in or shared client configs, avoid putting real secrets in shell history, and use a short expiration with regular rotation or revocation.
+The server does not use OAuth or browser sign-in. SSH keys, deploy tokens, and CI job tokens are not supported for its REST and GraphQL authentication. Keep literal tokens out of checked-in or shared client configs, avoid putting real secrets in shell history, and use a short expiration with regular rotation or revocation.
+
+### Linux: use an existing glab keyring entry
+
+Instead of passing `GITLAB_TOKEN`, set these two variables in the **MCP server environment** and restart the server:
+
+```sh
+export GITLAB_SECRET_TOOL_ATTRIBUTES='{"service":"glab:gitlab.example.com:token","username":""}'
+export GITLAB_URL='https://gitlab.example.com'
+```
+
+This example is equivalent to `secret-tool lookup service 'glab:gitlab.example.com:token' username ''`. Use the exact attribute names and string values of your entry, including empty values. **Set `GITLAB_URL` to the instance that issued the token**: the attributes select a credential, not its destination. If your client only forwards named variables, forward `GITLAB_SECRET_TOOL_ATTRIBUTES` and `GITLAB_URL` instead of `GITLAB_TOKEN`.
+
+At startup the server needs `secret-tool` on its `PATH` and access to the user's Secret Service session and unlocked keyring. When attributes are set, the server ignores `GITLAB_TOKEN` even if lookup fails. Leave `GITLAB_SECRET_TOOL_ATTRIBUTES` unset to keep using `GITLAB_TOKEN`.
 
 Merge the relevant server configuration below into your existing configuration, preserving unrelated settings.
 

@@ -1,8 +1,45 @@
 """Tests for reading settings from the environment 🧪."""
 
+import subprocess
+from unittest.mock import patch
+
 import pytest
 
 from gitlab_mcp.config import ConfigError, InvalidArtifactOriginsError, Settings
+
+
+def test_keyring_preserves_lookup_attributes():
+    """Explicit keyring attributes take precedence and preserve empty values."""
+    env = {
+        "GITLAB_URL": "https://gitlab.example.com:8443/gitlab/api/v4/",
+        "GITLAB_SECRET_TOOL_ATTRIBUTES": '{"service":"glab:gitlab.example.com:8443:token","username":""}',
+        "GITLAB_TOKEN": "unrelated",
+    }
+    with patch("subprocess.run") as run:
+        run.return_value.stdout = "from-keyring\n"
+        settings = Settings.from_env(env)
+
+    assert settings.token == "from-keyring"  # noqa: S105 - synthetic keyring output
+    assert run.call_args.args == (
+        ["secret-tool", "lookup", "--", "service", "glab:gitlab.example.com:8443:token", "username", ""],
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        FileNotFoundError(),
+        subprocess.TimeoutExpired("secret-tool", 10),
+        subprocess.CalledProcessError(1, "secret-tool"),
+    ],
+)
+def test_unavailable_keyring_raises_config_error(failure):
+    """Empty output and subprocess failures return a safe, actionable error."""
+    with patch("subprocess.run", side_effect=failure) as run:
+        run.return_value.stdout = "\n"
+        with pytest.raises(ConfigError, match="secret-tool"):
+            Settings.from_env({"GITLAB_SECRET_TOOL_ATTRIBUTES": '{"service":"jira","account":"you@example.com"}'})
 
 
 @pytest.mark.parametrize(
@@ -31,6 +68,10 @@ def test_url_is_normalized(raw_url, expected):
     ("env", "message"),
     [
         ({}, "GITLAB_TOKEN is not set"),
+        *[
+            ({"GITLAB_SECRET_TOOL_ATTRIBUTES": raw}, "GITLAB_SECRET_TOOL_ATTRIBUTES")
+            for raw in ("", "invalid", "[]", "{}", '{"service":null}', '{"":"a"}')
+        ],
         ({"GITLAB_TOKEN": "t", "GITLAB_URL": "gitlab.com"}, "must start with"),
         ({"GITLAB_TOKEN": "t", "GITLAB_TIMEOUT": "soon"}, "GITLAB_TIMEOUT"),
     ],
