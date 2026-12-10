@@ -6,8 +6,10 @@ gitlab.com and self-managed GitLab without needing the `glab` CLI.
 
 import importlib.metadata
 import ipaddress
+import json
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 lazy from collections.abc import Mapping
@@ -35,6 +37,54 @@ class MissingTokenError(ConfigError):
             "GITLAB_TOKEN is not set. Create a personal access token with "
             "the 'read_api' or 'api' scope and export it as GITLAB_TOKEN."
         )
+
+
+class InvalidAttributesError(ConfigError):
+    """The keyring lookup attributes are malformed."""
+
+    def __init__(self) -> None:
+        """Explain the format without exposing attributes."""
+        super().__init__("GITLAB_SECRET_TOOL_ATTRIBUTES must be a nonempty JSON object with named string values.")
+
+
+def _read_token(source: Mapping[str, str]) -> str:
+    """Read the selected credential without running a shell or exposing helper output."""
+    raw = source.get("GITLAB_SECRET_TOOL_ATTRIBUTES")
+    if raw is None:
+        if token := source.get("GITLAB_TOKEN", "").strip():
+            return token
+        raise MissingTokenError
+
+    try:
+        attributes = json.loads(raw)
+    except ValueError, RecursionError:
+        raise InvalidAttributesError from None
+    if not isinstance(attributes, dict) or not attributes:
+        raise InvalidAttributesError
+    args = ["secret-tool", "lookup", "--"]
+    for key, value in attributes.items():
+        if not key or not isinstance(value, str) or "\0" in key or "\0" in value:
+            raise InvalidAttributesError
+        args.extend((key, value))
+    try:
+        result = subprocess.run(  # noqa: S603
+            args,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=10,
+        )
+    except OSError, subprocess.SubprocessError, UnicodeError:
+        pass
+    else:
+        if token := result.stdout.strip():
+            return token
+    raise ConfigError(  # noqa: TRY003
+        "secret-tool could not read the GitLab token. Check that secret-tool is installed, "
+        "the keyring is unlocked, and the lookup attributes match a stored token."
+    )
 
 
 class InvalidUrlError(ConfigError):
@@ -160,7 +210,8 @@ class Settings:
 
         Supported variables:
         - GITLAB_URL: instance URL (default: https://gitlab.com)
-        - GITLAB_TOKEN: personal, project, or group access token (required)
+        - GITLAB_SECRET_TOOL_ATTRIBUTES: optional JSON object for a Linux keyring lookup
+        - GITLAB_TOKEN: personal, project, or group token when not using the keyring
         - GITLAB_TIMEOUT: request timeout in seconds (default: 30)
         - GITLAB_ARTIFACT_ORIGINS: comma-separated HTTPS origins trusted by the
           administrator for job artifact downloads (default: empty)
@@ -169,10 +220,6 @@ class Settings:
             ConfigError: When a variable is missing or invalid.
         """
         source = os.environ if env is None else env
-        token = source.get("GITLAB_TOKEN", "").strip()
-        if not token:
-            raise MissingTokenError
-
         # Users often paste URLs with a trailing slash or the /api/v4 suffix.
         url = source.get("GITLAB_URL", DEFAULT_URL).strip().rstrip("/").removesuffix("/api/v4")
         if not url.startswith(("https://", "http://")):
@@ -185,4 +232,4 @@ class Settings:
 
         artifact_origins = _parse_artifact_origins(source.get("GITLAB_ARTIFACT_ORIGINS", ""))
 
-        return cls(url=url, token=token, timeout=timeout, artifact_origins=artifact_origins)
+        return cls(url=url, token=_read_token(source), timeout=timeout, artifact_origins=artifact_origins)
