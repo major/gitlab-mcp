@@ -14,7 +14,7 @@ from mcp_helpers import call_tool
 
 
 async def test_compact_inventory_and_schema_budget(gitlab_env):
-    """Compact isolates its catalog and keeps landing guidance within the full schema budget."""
+    """Compact changes only snippet, job, and pipeline tools; both profiles share write contracts."""
     # Arrange / Act
     compact = gitlab_mcp.create_app("compact")
     async with Client(compact) as client:
@@ -28,8 +28,6 @@ async def test_compact_inventory_and_schema_budget(gitlab_env):
         "get_job",
         "get_job_artifact",
         "list_job_artifacts",
-        "land_merge_request",
-        "reply_to_thread",
         "create_pipeline",
         "create_merge_request_pipeline",
     } | {"read_snippet", "inspect_job", "start_pipeline"}
@@ -37,7 +35,7 @@ async def test_compact_inventory_and_schema_budget(gitlab_env):
     assert short["read_snippet"].annotations.open_world_hint is True
     size = lambda tool: len(json.dumps([tool.description, tool.input_schema]).encode())  # noqa: E731
     assert size(short["read_snippet"]) < sum(size(full[name]) for name in ("get_snippet", "get_snippet_file"))
-    assert len(full) == 49  # noqa: PLR2004
+    assert len(full) == 47  # noqa: PLR2004
     assert len(short) == 43  # noqa: PLR2004
     assert "create_merge_request_note" in short
     start = short["start_pipeline"]
@@ -64,13 +62,12 @@ async def test_compact_inventory_and_schema_budget(gitlab_env):
     assert batch.annotations.read_only_hint is False
     assert batch.annotations.destructive_hint is False
     assert batch.annotations.idempotent_hint is False
-    assert size(batch) < sum(size(full[name]) for name in ("reply_to_thread", "reply_to_threads"))
+    assert batch == full["reply_to_threads"]
     assert "resolve_open_threads" in short
-    assert not re.search(r"\breply_to_thread\b", compact.instructions or "")
-    assert not re.search(r"\breply_to_thread\b", batch.description)
-    assert not re.search(r"\breply_to_thread\b", short["create_merge_request_note"].description)
-    assert "reply_to_threads" in (compact.instructions or "")
-    assert "reply_to_thread(resolve=true)" in (gitlab_mcp.mcp.instructions or "")
+    for catalog, instructions in ((short, compact.instructions), (full, gitlab_mcp.mcp.instructions)):
+        advertised = json.dumps([instructions, [tool.model_dump() for tool in catalog.values()]])
+        assert not re.search(r"\b(?:reply_to_thread|land_merge_request)\b", advertised)
+        assert all(name in (instructions or "") for name in ("land_merge_requests", "reply_to_threads"))
     for text in ("one-item list", "APPROVE", "resolve=true", "resolve=false", "note_id", "repost"):
         assert text in batch.description
     landing = short["land_merge_requests"]
@@ -78,7 +75,7 @@ async def test_compact_inventory_and_schema_budget(gitlab_env):
     assert landing.annotations.destructive_hint is True
     assert landing.annotations.idempotent_hint is False
     assert landing.annotations.open_world_hint is True
-    assert size(landing) < sum(size(full[name]) for name in ("land_merge_request", "land_merge_requests"))
+    assert landing == full["land_merge_requests"]
     description = landing.description
     for text in (
         "one-item list",
@@ -96,8 +93,6 @@ async def test_compact_inventory_and_schema_budget(gitlab_env):
         "unknown",
     ):
         assert text in description
-    assert "land_merge_request`" not in description
-    assert "land_merge_request" not in (compact.instructions or "")
     assert gitlab_mcp.create_app() is gitlab_mcp.mcp
     assert gitlab_mcp.create_app("compact") is not compact
 
@@ -172,10 +167,6 @@ async def test_hidden_tools_and_pipeline_validation(gitlab_env):
         for name in ("get_snippet", "get_snippet_file"):
             with pytest.raises(ToolError):
                 await call_tool(name, {"snippet_id": 42}, app=app)
-        with pytest.raises(ToolError, match="Unknown tool"):
-            await call_tool("land_merge_request", {"project": "group/project", "iid": 42}, app=app)
-        with pytest.raises(ToolError, match="Unknown tool"):
-            await call_tool("reply_to_thread", {"project": "group/project", "iid": 42, "thread_id": "x"}, app=app)
         with pytest.raises(ToolError) as error:
             await call_tool(
                 "start_pipeline", {"variables": [{"key": "x", "value": {"secret": "private-value"}}]}, app=app
@@ -183,6 +174,15 @@ async def test_hidden_tools_and_pipeline_validation(gitlab_env):
         assert "private-value" not in str(error.value)
         assert "target" in str(error.value)
         assert not router.calls
+
+
+@pytest.mark.parametrize("profile", ["full", "compact"])
+@pytest.mark.parametrize("name", ["land_merge_request", "reply_to_thread"])
+async def test_removed_singletons_are_not_callable(gitlab_env, profile, name):
+    """Removed tools have no callable alias in either profile."""
+    with respx.mock() as router, pytest.raises(ToolError, match="Unknown tool"):
+        await call_tool(name, {}, app=gitlab_mcp.create_app(profile))
+    assert not router.calls
 
 
 def test_profile_selection_and_main(monkeypatch):

@@ -73,6 +73,19 @@ async def call_batch(**arguments: Any) -> dict[str, Any]:
 
 
 @respx.mock
+async def test_removed_scalar_cannot_cancel_a_merge(gitlab_env):
+    """The old scalar name is unknown, even for a valid cancellation."""
+    # Arrange
+    catch_all = respx.route().mock(return_value=httpx.Response(403))
+
+    # Act / Assert
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError, match="Unknown tool"):
+            await client.call_tool("land_merge_request", {"project": PROJECT, "iid": 2187, "mode": "cancel"})
+    assert not catch_all.called
+
+
+@respx.mock
 async def test_every_item_applied_with_train_positions(gitlab_env):
     """Each item lands in order, and each landing names its own position among the active cars."""
     # Arrange
@@ -140,15 +153,19 @@ async def test_connection_error_marks_item_unknown_and_is_not_retried(gitlab_env
     [
         ({"items": [{"iid": 2187, "sha": HEAD_SHA}, {"iid": 2187, "sha": HEAD_SHA}]}, "Repeated IIDs: 2187"),
         ({"items": [{"iid": 2187, "sha": HEAD_SHA}, {"iid": 2188}]}, "needs sha"),
-        ({"items": [{"iid": 2187, "sha": HEAD_SHA}], "mode": "cancel"}, "takes only project and iid"),
-        ({"items": [{"iid": 2187}], "mode": "cancel", "squash": False}, "takes only project and iid"),
-        ({"items": [{"iid": 2187}], "mode": "cancel", "remove_source_branch": False}, "takes only project and iid"),
+        ({"items": [{"iid": 2187, "sha": ""}]}, "needs sha"),
+        ({"items": [{"iid": 2187}], "mode": "now"}, "needs sha"),
+        ({"items": [{"iid": 2187}, {"iid": 2188, "sha": HEAD_SHA}], "mode": "cancel"}, "only iid in each item"),
+        ({"items": [{"iid": 2187}], "mode": "cancel", "squash": False}, "only iid in each item"),
+        ({"items": [{"iid": 2187}], "mode": "cancel", "remove_source_branch": False}, "only iid in each item"),
         ({"items": []}, "items"),
         ({"items": [{"iid": n, "sha": HEAD_SHA} for n in range(1, 22)]}, "items"),
     ],
     ids=[
         "duplicate-iid",
         "missing-sha-later-item",
+        "auto-empty-sha",
+        "now-no-sha",
         "cancel-with-sha",
         "cancel-squash-false",
         "cancel-remove-false",

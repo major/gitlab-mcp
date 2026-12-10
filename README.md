@@ -22,8 +22,8 @@ Set `GITLAB_MCP_PROFILE` in the server environment before launch. Restart the se
 
 | Profile | Tool catalog |
 | --- | --- |
-| `full` (default) | All tools, including `get_snippet` and `get_snippet_file`. |
-| `compact` | Replaces snippet reads with `read_snippet`, job reads with `inspect_job`, and pipeline creation with `start_pipeline`; uses batch tools for landing and thread replies. |
+| `full` (default) | 47 tools, including `get_snippet` and `get_snippet_file`. |
+| `compact` | 43 tools. Replaces snippet reads with `read_snippet`, job reads with `inspect_job`, and pipeline creation with `start_pipeline`. |
 
 Empty or unknown profile values are rejected.
 
@@ -31,9 +31,9 @@ The compact `read_snippet` and `inspect_job` tools advertise generic object outp
 
 In compact, `start_pipeline` requires `target="ref"` with `ref` and optional environment `variables`, or `target="merge_request"` with `iid`. A branch pipeline does not satisfy the MR pipeline gate. The expected SHA preflight is not atomic; `validate_only` skips the write. An observed active MR pipeline is refused but this is not a concurrency guarantee. Check GitLab before retrying an unknown or unverified write.
 
-In compact, use `land_merge_requests` with a one-item list for one merge request, or up to 20 items for a batch. Its response is a `results` list with per-item status and landing details, not the scalar landing response available in full. Check both the status and the nested landing result.
+In both profiles, pass a one-item list to `land_merge_requests` for one merge request, or up to 20 items for a batch. Check each `results` entry's `status` and `landing.result`: `applied` can mean the merge is still pending.
 
-For thread replies or resolutions in compact, use `reply_to_threads` with a one-item list for one thread or up to 20 items for a batch. The response has per-item results rather than the full profile's scalar reply response. Even a singleton adds best-effort per-merge-request post-write summary reads; read failures do not undo writes. `resolve_open_threads` remains available separately.
+For `reply_to_threads`, pass a one-item list for one thread or up to 20 items for a batch. Check each `results` entry's `status`, `warning`, and `note_id` before considering a retry. Do not repost a confirmed reply. Even a one-item call reads a best-effort post-write summary for each distinct MR in `merge_requests`; a summary read failure does not undo a write. To resolve every open thread without posting replies, use `resolve_open_threads`.
 
 ## Authentication 🔐
 
@@ -176,7 +176,6 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `get_snippet_file` | Read bounded UTF-8 snippet file content. |
 | `get_work_item` | Read a project or group work item and selected description content. |
 | `get_work_item_note` | Read a scoped human note body in bounded pages with a full-body hash. |
-| `land_merge_request` | Merge one merge request or cancel its queued merge. |
 | `land_merge_requests` | Merge or cancel up to 20 merge requests in order. |
 | `list_job_artifacts` | List one page of a job's artifact tree. |
 | `list_labels` | List project and ancestor-group labels or check requested label names. |
@@ -189,7 +188,6 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `list_todos` | List one bounded page of your to-dos. |
 | `list_work_item_notes` | Read a bounded page of human notes and their IDs for a work item. |
 | `post_review_notes` | Validate or post review notes (inline, or loaded from a `body_dir` of front-matter note files), cache bodies and position-only checks in one batch, and preview notes or cached body overrides in server-local Markdown. On a stale head, report what changed and keep the batch for re-validation on the new head. |
-| `reply_to_thread` | Reply to or resolve one merge request review thread. |
 | `reply_to_threads` | Reply to or resolve up to 20 review threads in order. |
 | `resolve_open_threads` | Resolve open review threads on one merge request. |
 | `retry_ci` | Retry a failed or canceled CI job or pipeline after checking its expected SHA. |

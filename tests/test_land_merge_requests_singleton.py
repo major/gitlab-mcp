@@ -1,4 +1,4 @@
-"""Tests for the land_merge_request tool, run through a real in-memory MCP client 🚦."""
+"""Singleton landing behavior through the land_merge_requests MCP tool 🚦."""
 
 import json
 from typing import Any
@@ -7,7 +7,6 @@ import httpx
 import pytest
 import respx
 from fastmcp import Client
-from fastmcp.exceptions import ToolError
 
 from gitlab_mcp import mcp
 
@@ -56,11 +55,21 @@ def mock_project(*, merge_trains_enabled: bool = False) -> respx.Route:
     )
 
 
-async def call_land(**extra: Any) -> dict:
-    """Call land_merge_request through the MCP protocol and return its data."""
+async def call_item(*, sha: str | None = None, **options: Any) -> dict[str, Any]:
+    """Land a one-item list and return its sole result row."""
+    item = {"iid": IID} if sha is None else {"iid": IID, "sha": sha}
     async with Client(mcp) as client:
-        result = await client.call_tool("land_merge_request", {"project": PROJECT, "iid": IID, **extra})
-    return result.structured_content
+        result = await client.call_tool("land_merge_requests", {"project": PROJECT, "items": [item], **options})
+    (row,) = result.structured_content["results"]
+    assert row["iid"] == IID
+    return row
+
+
+async def call_land(**options: Any) -> dict[str, Any]:
+    """Return the nested landing from an applied singleton write."""
+    row = await call_item(**options)
+    assert row["status"] == "applied"
+    return row["landing"]
 
 
 @pytest.mark.parametrize(
@@ -107,34 +116,6 @@ async def test_cancel_posts_to_cancel_endpoint(gitlab_env):
     # Assert
     assert route.call_count == 1
     assert data == {"result": "cancelled", "state": "opened", "merge_status": "mergeable"}
-
-
-@pytest.mark.parametrize(
-    ("arguments", "message"),
-    [
-        ({"mode": "auto"}, "needs sha"),
-        ({"mode": "auto", "sha": ""}, "needs sha"),
-        ({"mode": "now"}, "needs sha"),
-        ({"mode": "cancel", "sha": HEAD_SHA}, "takes only project and iid"),
-        ({"mode": "cancel", "squash": True}, "takes only project and iid"),
-        ({"mode": "cancel", "remove_source_branch": False}, "takes only project and iid"),
-    ],
-    ids=["auto-no-sha", "auto-empty-sha", "now-no-sha", "cancel-with-sha", "cancel-with-squash", "cancel-with-remove"],
-)
-@respx.mock
-async def test_invalid_arguments_fail_before_any_request(gitlab_env, arguments, message):
-    """Bad argument combinations fail before any request is sent."""
-    # Arrange
-    merge = respx.put(MERGE_URL).mock(return_value=httpx.Response(200, json={}))
-    cancel = respx.post(CANCEL_URL).mock(return_value=httpx.Response(200, json={}))
-    graphql = respx.post(GRAPHQL).mock(return_value=graphql_response(make_landing_node()))
-
-    # Act / Assert
-    with pytest.raises(ToolError, match=message):
-        await call_land(**arguments)
-    assert not merge.called
-    assert not cancel.called
-    assert not graphql.called
 
 
 @pytest.mark.parametrize(
@@ -222,29 +203,6 @@ async def test_missing_head_sha_or_pipeline_is_left_out(gitlab_env, node_fields,
 
 
 @respx.mock
-async def test_returns_landing_fields_in_lowercase_and_omits_empty_ones(gitlab_env):
-    """Strategy and status are lowercased, and empty fields are left out."""
-    # Arrange
-    mock_project()
-    respx.put(MERGE_URL).mock(return_value=httpx.Response(200, json={}))
-    node = make_landing_node(autoMergeStrategy="MERGE_TRAIN")
-    respx.post(GRAPHQL).mock(return_value=graphql_response(node))
-
-    # Act
-    data = await call_land(sha=HEAD_SHA)
-
-    # Assert
-    assert data == {
-        "result": "merge_train",
-        "state": "opened",
-        "merge_status": "mergeable",
-        "auto_merge_strategy": "merge_train",
-        "head_sha": HEAD_SHA,
-        "pipeline_status": "success",
-    }
-
-
-@respx.mock
 async def test_returns_merge_commit_sha_after_merge(gitlab_env):
     """A merged MR returns its merge commit SHA, with the head SHA and pipeline that were merged."""
     # Arrange
@@ -274,10 +232,13 @@ async def test_refused_merge_points_to_blockers(gitlab_env, status):
     mock_project()
     respx.put(MERGE_URL).mock(return_value=httpx.Response(status, json={"message": "Branch cannot be merged"}))
 
-    # Act / Assert
-    with pytest.raises(ToolError) as exc_info:
-        await call_land(sha=HEAD_SHA)
-    message = str(exc_info.value)
+    # Act
+    row = await call_item(sha=HEAD_SHA)
+
+    # Assert
+    assert row["status"] == "failed"
+    assert "landing" not in row
+    message = row["warning"]
     assert f"HTTP {status}" in message
     assert "Branch cannot be merged" in message
     assert message.endswith("Check blockers with get_merge_request.")
@@ -291,10 +252,14 @@ async def test_other_api_errors_pass_through_without_hint(gitlab_env, status):
     mock_project()
     respx.put(MERGE_URL).mock(return_value=httpx.Response(status, json={"message": "Nope"}))
 
-    # Act / Assert
-    with pytest.raises(ToolError, match=f"HTTP {status} for") as exc_info:
-        await call_land(sha=HEAD_SHA)
-    assert "Check blockers" not in str(exc_info.value)
+    # Act
+    row = await call_item(sha=HEAD_SHA)
+
+    # Assert
+    assert row["status"] == "failed"
+    assert "landing" not in row
+    assert f"HTTP {status} for" in row["warning"]
+    assert "Check blockers" not in row["warning"]
 
 
 @pytest.mark.parametrize("mode", ["auto", "now", "cancel"])
@@ -302,15 +267,20 @@ async def test_other_api_errors_pass_through_without_hint(gitlab_env, status):
 async def test_connection_error_during_write_reports_unknown_outcome(gitlab_env, mode):
     """A connection failure during the write says the outcome is unknown, and never re-reads."""
     # Arrange
-    mock_write(mode, side_effect=httpx.ConnectError("connection reset"))
+    write = mock_write(mode, side_effect=httpx.ConnectError("connection reset"))
     graphql = respx.post(GRAPHQL).mock(return_value=graphql_response(make_landing_node()))
     if mode == "auto":
         mock_project()
 
-    # Act / Assert
-    with pytest.raises(ToolError, match=r"outcome is unknown\. Check get_merge_request before retrying\.") as exc_info:
-        await call_land(mode=mode, sha=None if mode == "cancel" else HEAD_SHA)
-    assert "connection reset" in str(exc_info.value)
+    # Act
+    row = await call_item(mode=mode, sha=None if mode == "cancel" else HEAD_SHA)
+
+    # Assert
+    assert row["status"] == "unknown"
+    assert "landing" not in row
+    assert "connection reset" in row["warning"]
+    assert row["warning"].endswith("outcome is unknown. Check get_merge_request before retrying.")
+    assert write.call_count == 1
     assert not graphql.called
 
 

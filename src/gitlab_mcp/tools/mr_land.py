@@ -105,7 +105,7 @@ class ShaRequiredError(ToolError):
 
     def __init__(self, mode: str) -> None:
         """Name the mode and point at where the SHA comes from."""
-        super().__init__(f"Mode {mode!r} needs sha, the full head SHA from get_merge_request.")
+        super().__init__(f"Mode {mode!r} needs sha in each item, the full head SHA from get_merge_requests.")
 
 
 class CancelOptionsError(ToolError):
@@ -113,7 +113,7 @@ class CancelOptionsError(ToolError):
 
     def __init__(self) -> None:
         """Tell the agent which arguments to drop."""
-        super().__init__("Mode 'cancel' takes only project and iid. Drop sha, squash, and remove_source_branch.")
+        super().__init__("Mode 'cancel' takes only iid in each item. Drop sha, squash, and remove_source_branch.")
 
 
 class DuplicateIidError(ToolError):
@@ -339,41 +339,6 @@ async def _land_one(  # noqa: PLR0913, PLR0917 - each argument is one land optio
     return landing
 
 
-@mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True})
-async def land_merge_request(  # noqa: PLR0913, PLR0917 - each argument is a user-facing option.
-    ctx: Context,
-    project: Project,
-    iid: Iid,
-    sha: Annotated[
-        str | None,
-        Field(description="Full head SHA from get_merge_request. Required for auto and now."),
-    ] = None,
-    mode: Annotated[LandMode, Field(description="auto (default), now, or cancel.")] = "auto",
-    squash: Annotated[bool | None, Field(description="Squash the commits. Omit for the project default.")] = None,
-    remove_source_branch: Annotated[
-        bool | None,
-        Field(description="Delete the source branch after merging. Omit for the project default."),
-    ] = None,
-) -> MergeRequestLanding:
-    """Merge a merge request, or cancel a queued merge. Like `glab mr merge`.
-
-    - `auto` (default): join the merge train when the project has one, through the Merge Train API so a green
-      pipeline cannot skip the train. Otherwise merge when checks pass.
-    - `now`: merge right away and skip the train. Use it only when the user asks for it.
-    - `cancel`: leave the merge train or cancel auto-merge. Takes no `sha`, `squash`, or `remove_source_branch`.
-    - Get `sha` from get_merge_request. GitLab refuses the merge with 409 when the head has moved.
-    - `result`: `merge_train`, `auto_merge`, `merged`, `cancelled`, or `pending`. Use get_merge_request to see blockers.
-    - `auto` and `now` also return `head_sha` and `pipeline_status`, so you can confirm which commit was queued.
-    - For `merge_train` results, `train_position` (1-based among active cars), `train_status`, and
-      `train_pipeline_id` say where the MR sits in its train. They are left out when the MR is not found there.
-    - A `warning` says when GitLab waits for CI (`ci_must_pass`) but the MR has no head pipeline, for example
-      after a retarget with no new push. Start one with create_merge_request_pipeline.
-    - A refused merge (405, 406, 409, 422) says to check blockers. Never retry a failed write without checking first.
-    """
-    _check_land_args(mode, sha, squash, remove_source_branch)
-    return await _land_one(get_client(ctx), project, iid, sha, mode, squash, remove_source_branch)
-
-
 async def _land_batch_item(  # noqa: PLR0913, PLR0917 - each argument is one land option.
     client: GitLabClient,
     project: str,
@@ -399,7 +364,9 @@ async def land_merge_requests(  # noqa: PLR0913, PLR0917 - each argument is a us
     items: Annotated[
         list[LandItem],
         Field(
-            min_length=1, max_length=20, description="One to 20 merge requests with their full head SHA, in land order."
+            min_length=1,
+            max_length=20,
+            description="One to 20 merge requests in land order. For cancel, send IID only.",
         ),
     ],
     mode: Annotated[LandMode, Field(description="auto (default), now, or cancel. Applies to every item.")] = "auto",

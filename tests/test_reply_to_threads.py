@@ -22,12 +22,6 @@ NOTES_URL = API + DISCUSSION_PATH + "/notes"
 DISCUSSION_URL = API + DISCUSSION_PATH
 
 
-def count_response(resolvable: int, resolved: int) -> httpx.Response:
-    """Return the GraphQL thread-count envelope GitLab sends for one merge request."""
-    node = {"resolvableDiscussionsCount": resolvable, "resolvedDiscussionsCount": resolved}
-    return httpx.Response(200, json={"data": {"project": {"mergeRequest": node}}})
-
-
 def reply_status_response(
     resolvable: int,
     resolved: int,
@@ -47,25 +41,12 @@ def reply_status_response(
     return httpx.Response(200, json={"data": {"project": {"mergeRequest": node}}})
 
 
-def sent_variables(route: respx.Route) -> dict[str, Any]:
-    """Return the GraphQL variables from the last request the route received."""
-    return json.loads(route.calls.last.request.content)["variables"]
-
-
-async def call_reply(**arguments: Any) -> dict[str, Any]:
-    """Call reply_to_thread through the in-memory MCP client."""
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "reply_to_thread",
-            {"project": PROJECT, "iid": IID, "thread_id": "thread-1", **arguments},
-        )
-    return result.structured_content
-
-
-async def call_reply_batch(replies: list[dict[str, Any]], *, app: FastMCP = mcp) -> dict[str, Any]:
+async def call_reply_batch(
+    replies: list[dict[str, Any]], *, project: str = PROJECT, app: FastMCP = mcp
+) -> dict[str, Any]:
     """Call reply_to_threads through the in-memory MCP client."""
     async with Client(app) as client:
-        result = await client.call_tool("reply_to_threads", {"project": PROJECT, "replies": replies})
+        result = await client.call_tool("reply_to_threads", {"project": project, "replies": replies})
     return result.structured_content
 
 
@@ -119,11 +100,17 @@ async def test_compact_singleton_reply_batch(gitlab_env, mode):
     ],
 )
 @respx.mock
-async def test_reply_rejects_truncation_markers_before_http(gitlab_env, body):
-    """Truncated previews cannot be posted or resolved as complete replies."""
+async def test_batch_rejects_later_truncated_reply_before_any_write(gitlab_env, body):
+    """Truncated previews prevent all writes, including earlier valid replies."""
+    # Arrange
+    replies = [
+        {"iid": IID, "thread_id": "thread-1", "body": "Valid reply", "resolve": True},
+        {"iid": IID, "thread_id": "thread-2", "body": body, "resolve": True},
+    ]
+
     # Act / Assert
     with pytest.raises(ToolError, match="truncation marker") as error:
-        await call_reply(body=body, resolve=True)
+        await call_reply_batch(replies)
     assert "full" in str(error.value).lower()
     assert not respx.calls
 
@@ -142,134 +129,18 @@ async def test_reply_rejects_truncation_markers_before_http(gitlab_env, body):
 async def test_reply_accepts_normal_prose_and_fenced_paths(gitlab_env, body):
     """Ordinary prose and fenced paths are not truncation markers."""
     # Arrange
-    route = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": 321}))
-
+    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID, "body": body}))
     respx.get(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"notes": []}))
+    respx.post(GRAPHQL).mock(return_value=reply_status_response(1, 0))
+
     # Act
-    result = await call_reply(body=body)
+    result = await call_reply_batch([{"iid": IID, "thread_id": "thread-1", "body": body}])
 
     # Assert
-    assert result["note_id"] == 321  # noqa: PLR2004
-    assert json.loads(route.calls.last.request.content)["body"] == body
-
-
-@respx.mock
-async def test_batch_rejects_later_truncated_reply_before_any_write(gitlab_env):
-    """A bad later reply prevents earlier replies and resolutions from being written."""
-    # Arrange
-    replies = [
-        {"iid": IID, "thread_id": "thread-1", "body": "Valid reply", "resolve": True},
-        {"iid": IID, "thread_id": "thread-2", "body": "preview [truncated]", "resolve": True},
+    assert json.loads(note.calls.last.request.content) == {"body": body}
+    assert result["results"] == [
+        {"iid": IID, "thread_id": "thread-1", "status": "applied", "resolved": None, "note_id": NOTE_ID}
     ]
-
-    # Act / Assert
-    with pytest.raises(ToolError, match="truncation marker"):
-        await call_reply_batch(replies)
-    assert not respx.calls
-
-
-@respx.mock
-async def test_posts_reply_and_returns_only_the_note_id(gitlab_env):
-    """A reply uses the notes endpoint and does not include the note body in its result."""
-    # Arrange
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": 321, "body": "secret"}))
-
-    respx.get(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"notes": []}))
-    # Act
-    result = await call_reply(body="A useful reply")
-
-    # Assert
-    assert note.calls.last.request.read() == b'{"body":"A useful reply"}'
-    assert result == {"thread_id": "thread-1", "note_id": 321}
-
-
-@respx.mock
-async def test_reply_then_resolve_uses_two_ordered_writes(gitlab_env):
-    """A reply and a requested resolution are separate writes in the correct order."""
-    # Arrange
-    calls: list[str] = []
-    note = respx.post(NOTES_URL).mock(
-        side_effect=lambda request: (calls.append("reply"), httpx.Response(201, json={"id": 321}))[1]
-    )
-    resolve = respx.put(DISCUSSION_URL).mock(
-        side_effect=lambda request: (calls.append("resolve"), httpx.Response(200, json={"resolved": True}))[1]
-    )
-    respx.post(GRAPHQL).mock(side_effect=lambda request: (calls.append("count"), count_response(1, 1))[1])
-
-    # Act
-    result = await call_reply(body="Done", resolve=True)
-
-    # Assert
-    assert calls == ["reply", "resolve", "count"]
-    assert note.calls.last.request.read() == b'{"body":"Done"}'
-    assert resolve.calls.last.request.read() == b'{"resolved":true}'
-    assert result == {"thread_id": "thread-1", "note_id": 321, "resolved": True, "open_threads": 0}
-
-
-@respx.mock
-async def test_resolve_only_sends_no_note(gitlab_env):
-    """A missing body allows resolution without creating a reply."""
-    # Arrange
-    resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"resolved": True}))
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": 321}))
-    respx.post(GRAPHQL).mock(return_value=count_response(1, 1))
-
-    # Act
-    result = await call_reply(body=None, resolve=True)
-
-    # Assert
-    assert resolve.calls.call_count == 1
-    assert note.calls.call_count == 0
-    assert result == {"thread_id": "thread-1", "resolved": True, "open_threads": 0}
-
-
-@pytest.mark.parametrize(
-    ("resolvable", "resolved", "expected_open"),
-    [(1, 1, 0), (3, 1, 2)],
-    ids=["last-open-thread", "one-of-several"],
-)
-@respx.mock
-async def test_resolve_reports_open_threads_after_the_write(gitlab_env, resolvable, resolved, expected_open):
-    """The open count is read after the resolve write and reflects the MR's remaining open threads."""
-    # Arrange
-    calls: list[str] = []
-
-    def serve_resolve(request: httpx.Request) -> httpx.Response:
-        """Record the resolve write and accept it."""
-        calls.append("resolve")
-        return httpx.Response(200, json={"resolved": True})
-
-    def serve_counts(request: httpx.Request) -> httpx.Response:
-        """Record the count read and return the MR's discussion totals."""
-        calls.append("count")
-        return count_response(resolvable, resolved)
-
-    respx.put(DISCUSSION_URL).mock(side_effect=serve_resolve)
-    counts = respx.post(GRAPHQL).mock(side_effect=serve_counts)
-
-    # Act
-    result = await call_reply(resolve=True)
-
-    # Assert
-    assert calls == ["resolve", "count"]
-    assert sent_variables(counts) == {"fullPath": PROJECT, "iid": str(IID)}
-    assert result == {"thread_id": "thread-1", "resolved": True, "open_threads": expected_open}
-
-
-@respx.mock
-async def test_reply_without_resolve_keeps_shape_and_skips_the_count(gitlab_env):
-    """A reply that does not resolve has no open_threads field and makes no count read."""
-    # Arrange
-    respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
-    counts = respx.post(GRAPHQL).mock(return_value=count_response(1, 0))
-
-    respx.get(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"notes": []}))
-    # Act
-    result = await call_reply(body="Reply only")
-
-    # Assert
-    assert result == {"thread_id": "thread-1", "note_id": NOTE_ID}
-    assert counts.call_count == 0
 
 
 @respx.mock
@@ -278,31 +149,24 @@ async def test_reply_with_resolve_false_posts_then_reopens(gitlab_env):
     # Arrange
     note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
     reopen = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"resolved": False}))
+    summary = respx.post(GRAPHQL).mock(return_value=reply_status_response(1, 0))
 
     # Act
-    result = await call_reply(body="Please fix this", resolve=False)
+    result = await call_reply_batch(
+        [{"iid": IID, "thread_id": "thread-1", "body": "Please fix this", "resolve": False}]
+    )
 
     # Assert
-    assert [call.request.method for call in respx.calls] == ["POST", "PUT"]
+    assert [call.request for call in respx.calls] == [
+        note.calls.last.request,
+        reopen.calls.last.request,
+        summary.calls.last.request,
+    ]
     assert note.calls.last.request.read() == b'{"body":"Please fix this"}'
     assert reopen.calls.last.request.read() == b'{"resolved":false}'
-    assert result == {"thread_id": "thread-1", "note_id": NOTE_ID, "resolved": False}
-
-
-@respx.mock
-async def test_resolve_false_without_body_reopens_without_a_note(gitlab_env):
-    """A missing body allows reopening, the same way it allows resolving."""
-    # Arrange
-    reopen = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"resolved": False}))
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
-
-    # Act
-    result = await call_reply(body=None, resolve=False)
-
-    # Assert
-    assert reopen.calls.last.request.read() == b'{"resolved":false}'
-    assert note.call_count == 0
-    assert result == {"thread_id": "thread-1", "resolved": False}
+    assert result["results"] == [
+        {"iid": IID, "thread_id": "thread-1", "status": "applied", "resolved": False, "note_id": NOTE_ID}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -323,86 +187,50 @@ async def test_reply_without_resolve_reports_thread_state_after_the_post(gitlab_
     # Arrange
     note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
     thread = respx.get(DISCUSSION_URL).mock(return_value=httpx.Response(status, json=payload))
+    summary = respx.post(GRAPHQL).mock(return_value=reply_status_response(1, 0))
 
     # Act
-    result = await call_reply(body="Reply only")
+    result = await call_reply_batch([{"iid": IID, "thread_id": "thread-1", "body": "Reply only"}])
 
     # Assert
-    assert [call.request.method for call in respx.calls] == ["POST", "GET"]
-    assert note.call_count == thread.call_count == 1
-    expected_result = {"thread_id": "thread-1", "note_id": NOTE_ID}
-    if expected is not None:
-        expected_result["resolved"] = expected
-    assert result == expected_result
+    assert [call.request.method for call in respx.calls] == ["POST", "GET", "POST"]
+    assert note.call_count == thread.call_count == summary.call_count == 1
+    assert result["results"] == [
+        {"iid": IID, "thread_id": "thread-1", "status": "applied", "resolved": expected, "note_id": NOTE_ID}
+    ]
 
 
 @pytest.mark.parametrize(
-    ("failure", "expected_warning"),
+    ("failure", "expected_status", "expected_warning"),
     [
-        ({"side_effect": httpx.ConnectError("connection reset")}, "reopen outcome is unknown"),
-        ({"return_value": httpx.Response(403, json={"message": "Cannot reopen"})}, "reopen failed"),
+        ({"side_effect": httpx.ConnectError("connection reset")}, "unknown", "reopen outcome is unknown"),
+        ({"return_value": httpx.Response(403, json={"message": "Cannot reopen"})}, "partial", "reopen failed"),
     ],
     ids=["connection-error", "api-error"],
 )
 @respx.mock
-async def test_reopen_failure_after_reply_returns_warning_without_reposting(gitlab_env, failure, expected_warning):
+async def test_reopen_failure_after_reply_returns_warning_without_reposting(
+    gitlab_env, failure, expected_status, expected_warning
+):
     """A failed reopen after a posted reply returns the note ID and a warning, without retrying the reply."""
     # Arrange
     note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
     reopen = respx.put(DISCUSSION_URL).mock(**failure)
+    summary = respx.post(GRAPHQL).mock(return_value=reply_status_response(1, 0))
 
     # Act
-    result = await call_reply(body="Reply", resolve=False)
+    result = await call_reply_batch([{"iid": IID, "thread_id": "thread-1", "body": "Reply", "resolve": False}])
 
     # Assert
-    assert note.call_count == reopen.call_count == 1
-    assert result["note_id"] == NOTE_ID
-    warning = result["warning"].lower()
+    assert note.call_count == reopen.call_count == summary.call_count == 1
+    row = result["results"][0]
+    assert row["status"] == expected_status
+    assert row["note_id"] == NOTE_ID
+    warning = row["warning"].lower()
     assert "reply was posted" in warning
     assert expected_warning in warning
     assert "do not repost" in warning
-    assert "resolved" not in result
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        {"return_value": httpx.Response(403, json={"message": "Forbidden"})},
-        {"side_effect": httpx.ConnectError("connection reset")},
-    ],
-    ids=["api-error", "connection-error"],
-)
-@respx.mock
-async def test_failed_count_read_omits_open_threads_without_failing_the_write(gitlab_env, failure):
-    """A resolved thread still returns success when the follow-up count cannot be read."""
-    # Arrange
-    resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"resolved": True}))
-    respx.post(GRAPHQL).mock(**failure)
-
-    # Act
-    result = await call_reply(resolve=True)
-
-    # Assert
-    assert resolve.calls.call_count == 1
-    assert result == {"thread_id": "thread-1", "resolved": True}
-
-
-@pytest.mark.parametrize(
-    ("arguments", "message"),
-    [
-        ({"body": "   "}, "body"),
-        ({"body": None}, "resolve=False"),
-        ({"thread_id": ""}, "thread_id"),
-        ({"thread_id": "   "}, "thread_id"),
-    ],
-)
-@respx.mock
-async def test_invalid_requests_fail_without_network(gitlab_env, arguments, message):
-    """Empty replies, no-op requests, and empty thread IDs are rejected before network access."""
-    # Act / Assert
-    with pytest.raises(ToolError, match=message):
-        await call_reply(**arguments)
-    assert not respx.calls
+    assert row["resolved"] is None
 
 
 @respx.mock
@@ -414,117 +242,52 @@ async def test_full_gid_and_unsafe_components_are_encoded(gitlab_env):
     expected_url = (
         API + "/projects/group%2Fnested%20project/merge_requests/2187/discussions/" + "id%2Fwith%3Fquery/notes"
     )
-    route = respx.post(expected_url).mock(return_value=httpx.Response(201, json={"id": 456}))
+    route = respx.post(expected_url).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
     respx.get(expected_url.removesuffix("/notes")).mock(return_value=httpx.Response(200, json={"notes": []}))
+    summary = respx.post(GRAPHQL).mock(return_value=reply_status_response(1, 0))
 
     # Act
-    async with Client(mcp) as client:
-        result = await client.call_tool(
-            "reply_to_thread",
-            {"project": project, "iid": IID, "thread_id": thread_id, "body": "Reply"},
-        )
+    result = await call_reply_batch([{"iid": IID, "thread_id": thread_id, "body": "Reply"}], project=project)
 
     # Assert
-    assert route.called
-    assert result.structured_content == {"thread_id": "id/with?query", "note_id": 456}
+    assert result["results"] == [
+        {"iid": IID, "thread_id": "id/with?query", "status": "applied", "resolved": None, "note_id": NOTE_ID}
+    ]
     assert route.calls.last.request.url.raw_path.endswith(b"/discussions/id%2Fwith%3Fquery/notes")
+    assert json.loads(summary.calls.last.request.content)["variables"] == {"fullPath": project, "iid": str(IID)}
 
 
-@pytest.mark.parametrize("status", [403, 404])
+@pytest.mark.parametrize("body", ["Reply", None], ids=["reply-then-resolve", "resolve-only"])
+@pytest.mark.parametrize(
+    ("failure", "expected_status", "expected_warning"),
+    [
+        ({"return_value": httpx.Response(403, json={"message": "Not allowed"})}, "failed", "HTTP 403"),
+        ({"side_effect": httpx.ConnectError("connection reset")}, "unknown", "outcome is unknown"),
+    ],
+    ids=["api-error", "connection-error"],
+)
 @respx.mock
-async def test_post_api_errors_propagate_without_resolving(gitlab_env, status):
-    """A refused reply keeps the API error and prevents the resolution write."""
+async def test_first_write_failure_is_reported_without_attempting_another_write(
+    gitlab_env, body, failure, expected_status, expected_warning
+):
+    """A refused or uncertain first write reports the outcome and does not resolve or retry."""
     # Arrange
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(status, json={"message": "No permission"}))
-    resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={}))
-
-    # Act / Assert
-    with pytest.raises(ToolError, match=f"HTTP {status}"):
-        await call_reply(body="Reply", resolve=True)
-    assert note.called
-    assert not resolve.called
-
-
-@pytest.mark.parametrize("status", [403, 404])
-@respx.mock
-async def test_resolve_only_api_errors_propagate(gitlab_env, status):
-    """A resolution refusal with no reply passes the API error through."""
-    # Arrange
-    route = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(status, json={"message": "Cannot resolve"}))
-
-    # Act / Assert
-    with pytest.raises(ToolError, match=f"HTTP {status}"):
-        await call_reply(body=None, resolve=True)
-    assert route.called
-
-
-@respx.mock
-async def test_post_connection_error_reports_unknown_and_prevents_retry(gitlab_env):
-    """A lost connection while posting says the reply outcome is unknown and advises a thread check."""
-    # Arrange
-    note = respx.post(NOTES_URL).mock(side_effect=httpx.ConnectError("connection reset"))
-    resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={}))
-
-    # Act / Assert
-    with pytest.raises(ToolError, match="outcome is unknown") as exc_info:
-        await call_reply(body="Reply", resolve=True)
-    assert "get_merge_request_threads" in str(exc_info.value)
-    assert "before retrying" in str(exc_info.value)
-    assert note.calls.call_count == 1
-    assert not resolve.called
-
-
-@respx.mock
-async def test_resolution_failure_after_reply_returns_partial_success_without_reposting(gitlab_env):
-    """A resolution connection failure returns the posted note and a warning, without retrying the reply."""
-    # Arrange
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
-    resolve = respx.put(DISCUSSION_URL).mock(side_effect=httpx.ConnectError("connection reset"))
+    write = respx.put(DISCUSSION_URL).mock(**failure) if body is None else respx.post(NOTES_URL).mock(**failure)
+    summary = respx.post(GRAPHQL).mock(return_value=reply_status_response(1, 0))
 
     # Act
-    result = await call_reply(body="Reply", resolve=True)
+    result = await call_reply_batch([{"iid": IID, "thread_id": "thread-1", "body": body, "resolve": True}])
 
     # Assert
-    assert note.calls.call_count == 1
-    assert resolve.calls.call_count == 1
-    assert result["thread_id"] == "thread-1"
-    assert result["note_id"] == NOTE_ID
-    warning = result["warning"].lower()
-    assert "reply was posted" in warning
-    assert "resolution outcome is unknown" in warning
-    assert "get_merge_request_threads" in warning
-
-
-@respx.mock
-async def test_resolution_api_error_after_reply_returns_partial_success(gitlab_env):
-    """A resolution API refusal reports that the reply was posted and resolution failed."""
-    # Arrange
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
-    resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(403, json={"message": "Cannot resolve"}))
-
-    # Act
-    result = await call_reply(body="Reply", resolve=True)
-
-    # Assert
-    assert note.calls.call_count == 1
-    assert resolve.calls.call_count == 1
-    assert result["note_id"] == NOTE_ID
-    warning = result["warning"].lower()
-    assert "reply was posted" in warning
-    assert "resolution failed" in warning
-
-
-@respx.mock
-async def test_resolve_only_connection_error_reports_unknown(gitlab_env):
-    """A lost connection during resolve-only reports an unknown outcome without retrying."""
-    # Arrange
-    route = respx.put(DISCUSSION_URL).mock(side_effect=httpx.ConnectError("connection reset"))
-
-    # Act / Assert
-    with pytest.raises(ToolError, match="outcome is unknown") as exc_info:
-        await call_reply(body=None, resolve=True)
-    assert "get_merge_request_threads" in str(exc_info.value)
-    assert route.calls.call_count == 1
+    assert [call.request for call in respx.calls] == [write.calls.last.request, summary.calls.last.request]
+    row = result["results"][0]
+    assert row["status"] == expected_status
+    assert row["resolved"] is None
+    assert "note_id" not in row
+    assert "open_threads" not in row
+    assert expected_warning in row["warning"]
+    if expected_status == "unknown":
+        assert "get_merge_request_threads before retrying" in row["warning"]
 
 
 async def test_tool_is_a_non_idempotent_write_and_has_user_approval_guidance(gitlab_env):
@@ -534,7 +297,7 @@ async def test_tool_is_a_non_idempotent_write_and_has_user_approval_guidance(git
         tools = await client.list_tools()
 
     # Act
-    tool = next(tool for tool in tools if tool.name == "reply_to_thread")
+    tool = next(tool for tool in tools if tool.name == "reply_to_threads")
 
     # Assert
     assert tool.annotations.read_only_hint is False
@@ -543,7 +306,7 @@ async def test_tool_is_a_non_idempotent_write_and_has_user_approval_guidance(git
     assert tool.annotations.open_world_hint is True
     assert "glab mr note create --reply" in tool.description
     assert "glab mr note resolve" in tool.description
-    assert "approval" in tool.description.lower()
+    assert "Get explicit APPROVE" in " ".join(tool.description.split())
 
 
 @respx.mock
@@ -636,6 +399,14 @@ async def test_batch_keeps_cross_merge_request_writes_in_input_order(gitlab_env)
         ("status", 2187),
         ("status", 2188),
     ]
+    assert [json.loads(call.request.content) for call in respx.calls[:6]] == [
+        {"body": "first"},
+        {"resolved": True},
+        {"body": "second"},
+        {"resolved": True},
+        {"body": "third"},
+        {"resolved": True},
+    ]
     assert [row["status"] for row in result["results"]] == ["applied"] * 3
     assert [row["resolved"] for row in result["results"]] == [True] * 3
     assert [row.get("open_threads") for row in result["results"]] == [None, 0, 0]
@@ -667,18 +438,19 @@ async def test_batch_size_bounds_reject_before_writes(gitlab_env, count):
 
 
 @pytest.mark.parametrize(
-    "invalid_reply",
+    ("invalid_reply", "message"),
     [
-        {"iid": 2188, "thread_id": " ", "body": "reply"},
-        {"iid": 2188, "thread_id": "thread", "body": "  "},
-        {"iid": 2188, "thread_id": "thread"},
+        ({"iid": 2188, "thread_id": "", "body": "reply"}, "thread_id"),
+        ({"iid": 2188, "thread_id": " ", "body": "reply"}, "thread_id"),
+        ({"iid": 2188, "thread_id": "thread", "body": "  "}, "body"),
+        ({"iid": 2188, "thread_id": "thread", "body": None}, "resolve=False"),
     ],
 )
 @respx.mock
-async def test_batch_validates_every_item_before_any_write(gitlab_env, invalid_reply):
+async def test_batch_validates_every_item_before_any_write(gitlab_env, invalid_reply, message):
     """An invalid later input prevents earlier batch entries from being written."""
     # Act / Assert
-    with pytest.raises(ToolError):
+    with pytest.raises(ToolError, match=message):
         await call_reply_batch(
             [
                 {"iid": 2187, "thread_id": "thread", "body": "valid"},
@@ -719,7 +491,7 @@ async def test_batch_connection_error_is_unknown_and_later_items_continue(gitlab
 
 @respx.mock
 async def test_batch_resolution_5xx_is_unknown_not_failed(gitlab_env):
-    """A swallowed single-tool resolution warning is corrected to an uncertain batch outcome."""
+    """A resolution 5xx after a reply is uncertain and retains the posted note ID."""
     # Arrange
     note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
     resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(503, json={"message": "Server error"}))
@@ -749,7 +521,11 @@ async def test_batch_retains_reply_id_after_resolution_connection_error(gitlab_e
     # Assert
     assert result["results"][0]["status"] == "unknown"
     assert result["results"][0]["note_id"] == NOTE_ID
-    assert "do not repost" in result["results"][0]["warning"].lower()
+    warning = result["results"][0]["warning"].lower()
+    assert "reply was posted" in warning
+    assert "resolution outcome is unknown" in warning
+    assert "get_merge_request_threads before retrying" in warning
+    assert "do not repost" in warning
     assert note.call_count == resolve.call_count == status.call_count == 1
 
 
@@ -766,7 +542,7 @@ async def test_batch_reopen_reports_applied_and_5xx_as_unknown(gitlab_env):
     # Act
     result = await call_reply_batch(
         [
-            {"iid": IID, "thread_id": "thread-1", "resolve": False},
+            {"iid": IID, "thread_id": "thread-1", "body": None, "resolve": False},
             {"iid": IID, "thread_id": "thread-2", "body": "Please fix", "resolve": False},
         ]
     )
@@ -779,6 +555,8 @@ async def test_batch_reopen_reports_applied_and_5xx_as_unknown(gitlab_env):
     assert result["results"][1]["note_id"] == NOTE_ID
     assert "do not repost" in result["results"][1]["warning"].lower()
     assert reopen.call_count == note.call_count == failed.call_count == 1
+    assert "note_id" not in result["results"][0]
+    assert reopen.calls.last.request.read() == b'{"resolved":false}'
 
 
 @respx.mock
@@ -855,6 +633,10 @@ async def test_batch_omits_open_threads_when_the_last_resolution_fails(gitlab_en
     # Assert
     assert [row["status"] for row in result["results"]] == ["applied", "partial"]
     assert [row["note_id"] for row in result["results"]] == [1, 2]
+    warning = result["results"][1]["warning"].lower()
+    assert "reply was posted" in warning
+    assert "resolution failed" in warning
+    assert "do not repost" in warning
     assert all("open_threads" not in row for row in result["results"])
     assert counts.call_count == 1
     assert result["merge_requests"] == [
@@ -1093,14 +875,13 @@ async def test_invalid_status_values_are_omitted_without_changing_write_result(
 
 @pytest.mark.parametrize(
     "failure",
-    ["status-read-error", "missing-counts", "invalid-counts"],
-    ids=["status-read-error", "missing-counts", "invalid-counts"],
+    ["status-read-error", "connection-error", "missing-counts", "invalid-counts"],
 )
 @respx.mock
 async def test_batch_status_or_count_read_failures_keep_successful_writes(gitlab_env, failure):
     """A failed status request or invalid counts add a warning without changing a successful write."""
     # Arrange
-    note = respx.post(NOTES_URL).mock(return_value=httpx.Response(201, json={"id": NOTE_ID}))
+    resolve = respx.put(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"resolved": True}))
     if failure == "missing-counts":
         response = httpx.Response(
             200,
@@ -1124,16 +905,18 @@ async def test_batch_status_or_count_read_failures_keep_successful_writes(gitlab
         )
     else:
         response = httpx.Response(403, json={"message": "Status not available"})
-    status = respx.post(GRAPHQL).mock(return_value=response)
+    status = respx.post(GRAPHQL)
+    if failure == "connection-error":
+        status.mock(side_effect=httpx.ConnectError("connection reset"))
+    else:
+        status.mock(return_value=response)
 
-    respx.get(DISCUSSION_URL).mock(return_value=httpx.Response(200, json={"notes": []}))
     # Act
-    result = await call_reply_batch([{"iid": IID, "thread_id": "thread-1", "body": "Reply"}])
+    result = await call_reply_batch([{"iid": IID, "thread_id": "thread-1", "resolve": True}])
 
     # Assert
-    assert note.call_count == 1
-    assert status.call_count == 1
-    assert result["results"][0]["status"] == "applied"
+    assert resolve.call_count == status.call_count == 1
+    assert result["results"] == [{"iid": IID, "thread_id": "thread-1", "status": "applied", "resolved": True}]
     summary = result["merge_requests"][0]
     assert summary["iid"] == IID
     assert "open_threads" not in summary

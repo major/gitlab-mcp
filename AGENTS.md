@@ -45,7 +45,7 @@ FastMCP server (stdio) that gives agents GitLab tools. It talks to the GitLab RE
 - Tool output is sent to an agent on every call, so keep it token-lean: small Pydantic models, TSV strings for lists of rows (fixed columns, so no row looks like it is missing data), dates trimmed to `YYYY-MM-DD`.
 - Tool docstrings and `Field(description=...)` are the agent-facing docs. Name the matching `glab` command in the docstring.
 - Use `Literal[...]` for enum-like args instead of a separate "list values" tool.
-- Mark read-only tools with `annotations={"readOnlyHint": True, "openWorldHint": True}`. Write tools set `readOnlyHint: False`, and `destructiveHint: True` when the change cannot be undone (see `land_merge_request`).
+- Mark read-only tools with `annotations={"readOnlyHint": True, "openWorldHint": True}`. Write tools set `readOnlyHint: False`, and `destructiveHint: True` when the change cannot be undone (see `land_merge_requests`).
 - Write tools never auto-retry. A connection error during a write means the outcome is unknown, so say that instead of "failed".
 - Prefer one GraphQL query per page over many REST calls when it saves round trips. Bound client-side scans (see `MAX_PAGES`).
 

@@ -57,10 +57,8 @@ WRITE_TOOLS = {
     "edit_merge_request_description",
     "edit_merge_request_note",
     "edit_work_item_description",
-    "land_merge_request",
     "land_merge_requests",
     "post_review_notes",
-    "reply_to_thread",
     "reply_to_threads",
     "resolve_open_threads",
     "retry_ci",
@@ -264,7 +262,8 @@ async def test_server_instruction_tool_references_are_registered(gitlab_env):
         "create_merge_request",
         "list_labels",
         "get_merge_request_threads",
-        "reply_to_thread",
+        "reply_to_threads",
+        "land_merge_requests",
         "edit_merge_request_description",
     } <= referenced_names
 

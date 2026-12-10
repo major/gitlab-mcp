@@ -238,17 +238,6 @@ class MergeRequestThreadCountsBatch(BaseModel):
     missing_iids: list[int] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
-class ThreadReplyResult(BaseModel):
-    """The result of replying to or resolving one discussion thread."""
-
-    thread_id: str
-    note_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    resolved: bool | None = Field(default=None, exclude_if=lambda value: value is None)
-    # Set only after a successful resolve. The MR's open thread count after the write, or None if it could not be read.
-    open_threads: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    warning: str = Field(default="", exclude_if=lambda value: not value)
-
-
 class ThreadReplyRequest(BaseModel):
     """One validated reply or resolution in a batch."""
 
@@ -945,28 +934,19 @@ async def _read_thread_resolved(client: GitLabClient, discussion_path: str) -> b
     return _resolved_from_discussion(discussion)
 
 
-async def _write_thread_reply(  # noqa: C901, PLR0913, PLR0917 - distinct write outcomes and the user-facing inputs.
+async def _write_thread_reply(  # noqa: PLR0913, PLR0917 - reply and resolve-all share this write path.
     client: GitLabClient,
     project: str,
     iid: int,
     thread_id: str,
     body: str | None,
     resolve: bool | None,
-) -> ThreadReplyResult:
-    """Post the reply, then resolve, reopen, or read the thread state, without reading the thread count afterward.
-
-    `resolve=None` leaves the state unchanged. The public tools add the count. A batch reads it once per MR instead
-    of once per item.
-    """
+) -> ThreadReplyBatchItem:
+    """Apply one validated reply or discovered resolution, leaving MR summary reads to the caller."""
     bare_thread_id = bare_id(thread_id)
+    # 🧵 Resolve-all also accepts IDs discovered from GitLab, not just validated request items.
     if not bare_thread_id.strip():
         raise ToolError("thread_id must not be empty.")  # noqa: TRY003
-    if body is not None and not body.strip():
-        raise ToolError("body must not be empty or whitespace.")  # noqa: TRY003
-    if body is not None and has_truncation_marker(body):
-        raise ToolError(TRUNCATION_MARKER_ERROR)
-    if body is None and resolve is None:
-        raise ToolError("Provide a reply body or set resolve=True or resolve=False.")  # noqa: TRY003
 
     discussion_path = f"{mr_rest_path(project, iid)}/discussions/{quote(bare_thread_id, safe='')}"
     note_id: int | None = None
@@ -982,35 +962,37 @@ async def _write_thread_reply(  # noqa: C901, PLR0913, PLR0917 - distinct write 
 
     if resolve is None:
         resolved = await _read_thread_resolved(client, discussion_path)
-        return ThreadReplyResult(thread_id=bare_thread_id, note_id=note_id, resolved=resolved)
+        return ThreadReplyBatchItem(
+            iid=iid, thread_id=bare_thread_id, status="applied", note_id=note_id, resolved=resolved
+        )
 
     # 🔁 Resolve and reopen share one write. Only the wording and the target state differ.
     action = "resolution" if resolve else "reopen"
     try:
         await client.request("PUT", discussion_path, json={"resolved": resolve})
-    except GitLabConnectionError as exc:
-        if body is None:
+    except ToolError as exc:
+        uncertain = _is_uncertain_write_error(exc)
+        if body is None and isinstance(exc, GitLabConnectionError):
             raise ToolError(  # noqa: TRY003
                 f"{exc} {action.capitalize()} outcome is unknown. Check get_merge_request_threads before retrying."
             ) from exc
-        return ThreadReplyResult(
-            thread_id=bare_thread_id,
-            note_id=note_id,
-            warning=(
-                f"Reply was posted (note ID {note_id}) but {action} outcome is unknown: {exc} "
-                "Check get_merge_request_threads before retrying. Do not repost the reply."
-            ),
-        )
-    except ToolError as exc:
         if body is None:
             raise
-        return ThreadReplyResult(
+        detail = (
+            f"{action} outcome is unknown: {exc} Check get_merge_request_threads before retrying."
+            if uncertain
+            else f"{action} failed: {exc}"
+        )
+        return ThreadReplyBatchItem(
+            iid=iid,
             thread_id=bare_thread_id,
+            status="unknown" if uncertain else "partial",
+            resolved=None,
             note_id=note_id,
-            warning=f"Reply was posted (note ID {note_id}) but {action} failed: {exc} Do not repost the reply.",
+            warning=f"Reply was posted (note ID {note_id}) but {detail} Do not repost the reply.",
         )
 
-    return ThreadReplyResult(thread_id=bare_thread_id, note_id=note_id, resolved=resolve)
+    return ThreadReplyBatchItem(iid=iid, thread_id=bare_thread_id, status="applied", note_id=note_id, resolved=resolve)
 
 
 def _is_uncertain_write_error(exc: ToolError) -> bool:
@@ -1048,46 +1030,6 @@ def _failed_write_item(iid: int, thread_id: str, exc: ToolError) -> ThreadReplyB
         "openWorldHint": True,
     }
 )
-async def reply_to_thread(  # noqa: PLR0913, PLR0917 - user-facing inputs.
-    ctx: Context,
-    project: Project,
-    iid: Iid,
-    thread_id: str,
-    body: Annotated[str | None, Field(description="Reply text. Omit only when resolving the thread.")] = None,
-    resolve: Annotated[
-        bool | None,
-        Field(
-            description="True resolves the thread after a successful reply, or resolves it alone. False reopens it. "
-            "Omit to leave the state unchanged."
-        ),
-    ] = None,
-) -> ThreadReplyResult:
-    """Reply to, resolve, or reopen a review thread. Like `glab mr note create --reply` and `glab mr note resolve`.
-
-    Bodies containing truncation markers are rejected.
-    Get user approval before posting a reply or changing a thread's state. A missing body is allowed only with
-    `resolve=True` or `resolve=False`. `resolve=True` resolves the thread, `resolve=False` reopens it, and omitting
-    `resolve` leaves its state unchanged. Without `resolve`, `resolved` is the state read after the reply, and it is
-    left out if that read fails. Replying and changing state are separate GitLab writes. If the state change fails
-    after a reply, the result says not to repost the reply.
-    After a successful resolve, `open_threads` is the MR's open thread count after the write. It is left out if that
-    count cannot be read.
-    """
-    client = get_client(ctx)
-    outcome = await _write_thread_reply(client, project, iid, thread_id, body, resolve)
-    if resolve and outcome.resolved:
-        outcome.open_threads = await _read_open_threads(client, project, iid)
-    return outcome
-
-
-@mcp.tool(
-    annotations={
-        "readOnlyHint": False,
-        "destructiveHint": False,
-        "idempotentHint": False,
-        "openWorldHint": True,
-    }
-)
 async def reply_to_threads(
     ctx: Context,
     project: Project,
@@ -1099,10 +1041,10 @@ async def reply_to_threads(
     """Reply to or resolve up to 20 review threads in order.
 
     Bodies containing truncation markers are rejected. Malformed input rejects the whole batch before writes;
-    runtime failures are reported per item.
+    runtime failures are reported per item in `results`, even for one thread.
     Like `glab mr note create --reply` and `glab mr note resolve`. Use a one-item list for one thread. Get explicit
-    APPROVE before replying or resolving. A missing body requires `resolve=true` or `resolve=false`; `resolve=false`
-    reopens the thread.
+    APPROVE before replying, resolving, or reopening. Without a body, set `resolve=true` to resolve or `resolve=false`
+    to reopen.
     Reply and state change are separate writes, in that order. Items run sequentially; failure does not stop later
     items or roll back writes. Writes are never retried. Check each status, warning, and `note_id`. If a reply was
     posted but the resolve or reopen failed or is unknown, do not repost the whole item; check GitLab before proceeding.
@@ -1125,7 +1067,6 @@ async def reply_to_threads(
     last_resolve = _last_resolve_positions(replies)
     results: list[ThreadReplyBatchItem] = []
     for reply in replies:
-        thread_id = bare_id(reply.thread_id)
         try:
             outcome = await _write_thread_reply(
                 client,
@@ -1136,30 +1077,8 @@ async def reply_to_threads(
                 reply.resolve,
             )
         except ToolError as exc:
-            results.append(_failed_write_item(reply.iid, thread_id, exc))
-            continue
-
-        warning = outcome.warning
-        uncertain_resolution = bool(re.search(r"GitLab returned HTTP (?:408|5\d\d)\b", warning))
-        if uncertain_resolution:
-            # The single tool reports all state-change ToolErrors as failures, but a timeout or 5xx can hide a write.
-            warning = re.sub(r"\b(resolution|reopen) failed:", r"\1 outcome is unknown:", warning)
-        if uncertain_resolution or "outcome is unknown" in warning.lower():
-            status: ThreadReplyBatchStatus = "unknown"
-        elif warning:
-            status = "partial"
-        else:
-            status = "applied"
-        results.append(
-            ThreadReplyBatchItem(
-                iid=reply.iid,
-                thread_id=outcome.thread_id,
-                status=status,
-                resolved=outcome.resolved,
-                note_id=outcome.note_id,
-                warning=warning,
-            )
-        )
+            outcome = _failed_write_item(reply.iid, bare_id(reply.thread_id), exc)
+        results.append(outcome)
 
     merge_requests = [
         await _read_thread_reply_status(client, project, requested_iid)

@@ -82,9 +82,10 @@ mcp = FastMCP(
         "GitLab. Call get_current_user first to learn who you are acting as. "
         "For merge request lifecycle work, push the branch before create_merge_request; "
         "use list_labels(search=...) to find labels, "
-        'get_merge_request_threads(state="open") to triage, reply_to_thread(resolve=true) to respond or resolve; '
-        "use reply_to_threads for batched replies and post-write approval and auto-merge summaries; "
-        "use resolve_open_threads to close every open thread, and "
+        'get_merge_request_threads(state="open") to triage, and reply_to_threads to reply, resolve, or reopen. '
+        "For one thread, pass a one-item list in replies; check results and the approval and auto-merge summaries. "
+        "For land_merge_requests, pass a one-item list in items for one MR; check each status and landing.result. "
+        "Use resolve_open_threads to close every open thread, and "
         "use edit_merge_request_description to update the description; prefer edits=[...] for several changes "
         "instead of a loop. Preview with validate_only=true and hashes enabled, show the user, and after APPROVE "
         "send the same edits with expected_hash set to the returned base_hash. A preview with return_hashes=false "
