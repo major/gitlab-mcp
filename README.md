@@ -181,6 +181,7 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `list_job_artifacts` | List one page of a job's artifact tree. |
 | `list_labels` | List project and ancestor-group labels or check requested label names. |
 | `list_merge_requests` | List project merge requests with optional filters. |
+| `unresolved-merge-requests` | Find your open MRs across projects with an unresolved review thread or an unanswered plain comment. |
 | `list_merge_train` | List active merge train entries. |
 | `list_pipeline_schedules` | List one page of a project's pipeline schedules. |
 | `list_pipelines` | List one page of project, merge request, or schedule pipelines. |

@@ -80,6 +80,33 @@ query(
 }
 """
 
+AUTHORED_OPEN_QUERY = """
+query($after: String) {
+  currentUser {
+    authoredMergeRequests(state: opened, includeArchived: true, first: 10, after: $after) {
+      nodes {
+        iid title webUrl project { fullPath }
+        resolvableDiscussionsCount resolvedDiscussionsCount userDiscussionsCount
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+FEEDBACK_DISCUSSIONS_QUERY = """
+query($fullPath: ID!, $iid: String!, $after: String) {
+  project(fullPath: $fullPath) {
+    mergeRequest(iid: $iid) {
+      discussions(first: 100, after: $after) {
+        nodes { resolvable resolved notes(first: 1) { count nodes { system } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
 # One merge request with its status facts and the first page of discussions.
 MERGE_REQUEST_QUERY = """
 query(
@@ -268,6 +295,14 @@ class MergeRequestList(BaseModel):
     )
     has_more: bool
     labels_complete: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class FeedbackInbox(BaseModel):
+    """One page of confirmed matches from the authenticated user's open MRs."""
+
+    merge_requests: str = Field(description="TSV: web_url, title, and one reason the MR matched.")
+    next_cursor: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    unchecked_urls: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
 class MergeTrainList(BaseModel):
@@ -620,6 +655,70 @@ def _normalize_timestamp(value: str | None, name: str) -> str | None:
             f"{name} must be a timezone-aware ISO 8601 datetime, such as 2026-10-01T12:30:00Z."
         )
     return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _discussion_reason(discussion: dict[str, Any]) -> str | None:
+    """Identify actionable feedback without fetching note bodies or replies."""
+    notes = discussion["notes"]
+    if not notes["nodes"] or notes["nodes"][0]["system"]:
+        return None
+    if discussion["resolvable"]:
+        return None if discussion["resolved"] else "open_thread"
+    return "unanswered_comment" if notes["count"] == 1 else None
+
+
+async def _feedback_reason(client: GitLabClient, mr: dict[str, Any]) -> str | None:
+    """Return one matching reason, None for no match, or unchecked if the scan was incomplete."""
+    total = mr["resolvableDiscussionsCount"]
+    resolved = mr["resolvedDiscussionsCount"]
+    if total is not None and resolved is not None:
+        if total > resolved:
+            return "open_thread"
+        if total == resolved == mr["userDiscussionsCount"]:
+            return None
+
+    variables = {"fullPath": mr["project"]["fullPath"], "iid": mr["iid"], "after": None}
+    for _ in range(MAX_PAGES):
+        data = await client.graphql(FEEDBACK_DISCUSSIONS_QUERY, variables)
+        # 🔒 Access can change between listing an MR and checking its comments.
+        if not (node := (data["project"] or {}).get("mergeRequest")):
+            return "unchecked"
+        page = node["discussions"]
+        for discussion in page["nodes"]:
+            if reason := _discussion_reason(discussion):
+                return reason
+        if not page["pageInfo"]["hasNextPage"]:
+            return None
+        variables["after"] = page["pageInfo"]["endCursor"]
+    return "unchecked"
+
+
+@mcp.tool(name="unresolved-merge-requests", annotations={"readOnlyHint": True, "openWorldHint": True})
+async def unresolved_merge_requests(ctx: Context, cursor: str | None = None) -> FeedbackInbox:
+    """Find my open MRs across projects with an unresolved review thread or an unreplied plain comment.
+
+    Like `glab mr list --author=@me`, with discussion checks. System notes do not count. Follow next_cursor
+    even on empty pages. Check unchecked_urls with get_merge_request_threads if a discussion scan hit its
+    page cap or the MR became inaccessible.
+    """
+    client = get_client(ctx)
+    data = await client.graphql(AUTHORED_OPEN_QUERY, {"after": cursor})
+    if not (user := data["currentUser"]):
+        raise ToolError("Cannot identify the authenticated GitLab user. Check the token.")  # noqa: TRY003
+    page = user["authoredMergeRequests"]
+    rows = ["web_url\ttitle\treason"]
+    unchecked = []
+    for mr in page["nodes"]:
+        reason = await _feedback_reason(client, mr)
+        if reason == "unchecked":
+            unchecked.append(mr["webUrl"])
+        elif reason:
+            rows.append(f"{mr['webUrl']}\t{_cell(mr['title'])}\t{reason}")
+    return FeedbackInbox(
+        merge_requests="\n".join(rows),
+        next_cursor=page["pageInfo"]["endCursor"] if page["pageInfo"]["hasNextPage"] else None,
+        unchecked_urls=unchecked,
+    )
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})

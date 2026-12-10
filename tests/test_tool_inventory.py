@@ -42,6 +42,7 @@ READ_ONLY_TOOLS = {
     "list_snippets",
     "list_todos",
     "list_work_item_notes",
+    "unresolved-merge-requests",
 }
 WRITE_TOOLS = {
     "create_issue",
