@@ -137,6 +137,29 @@ def _parse_next_page(value: str | None) -> int | None:
     return page
 
 
+def _validate_offset_pagination(response: httpx.Response, page: int, next_page: int | None) -> None:
+    """Reject optional offset headers that contradict the requested page or continuation."""
+    message = "GitLab returned inconsistent pagination headers."
+    page_header = response.headers.get("X-Page")
+    total_header = response.headers.get("X-Total-Pages")
+    try:
+        reported_page = _parse_next_page(page_header)
+        total_pages = _parse_next_page(total_header)
+    except ToolError:
+        raise ToolError(message) from None
+    if page_header is not None and reported_page != page:
+        raise ToolError(message)
+    if total_header is not None:
+        if total_pages is None or page > total_pages:
+            raise ToolError(message)
+        expected_next = page + 1 if page < total_pages else None
+        if next_page != expected_next:
+            raise ToolError(message)
+    # A Link can disprove completion, but its URL is never used to fetch a page.
+    if next_page is None and response.links.get("next", {}).get("rel") == "next":
+        raise ToolError(message)
+
+
 def _trace_window_length(content_range: str | None, offset: int, requested_end: int, path: str) -> int:
     """Validate a partial trace range and return its exact expected body length."""
     match = (
@@ -280,8 +303,9 @@ class GitLabClient:
 
         Compression is disabled and rejected if the server ignores the request,
         so the byte cap also bounds the bytes passed to the JSON parser.
-        When `require_next_page_header` is true, only an explicit empty
-        `X-Next-Page` header confirms the last page. Otherwise, absence also means None.
+        When `require_next_page_header` is true, the last page requires an explicit
+        empty `X-Next-Page` and no conflicting pagination headers. Otherwise,
+        absence also means None.
 
         Raises:
             ValueError: When `max_bytes` is not positive.
@@ -336,6 +360,8 @@ class GitLabClient:
             if require_next_page_header and next_page_header is None:
                 raise ToolError("GitLab did not return the required X-Next-Page header.")  # noqa: TRY003
             next_page = _parse_next_page(next_page_header)
+            if require_next_page_header:
+                _validate_offset_pagination(response, params.get("page", 1), next_page)
             try:
                 body = json.loads(data)
             except (ValueError, RecursionError) as exc:

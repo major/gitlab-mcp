@@ -95,7 +95,13 @@ async def test_queue_checks_open_candidates_and_keeps_unchecked_separate(gitlab_
         ),
     )
     failed = respx.get(notes_url(6)).mock(side_effect=[notes_page([], next_page="2"), httpx.Response(403)])
-    regular = respx.get(notes_url(5)).mock(return_value=notes_page([]))
+    regular = respx.get(notes_url(5)).mock(
+        return_value=httpx.Response(
+            200,
+            json=[],
+            headers={"X-Next-Page": "", "X-Page": "1", "X-Total-Pages": "1", "Link": f'<{notes_url(5)}>; rel="first"'},
+        ),
+    )
     # No routes for the self-authored MR or the MR with no visible author.
     # RESPX fails the call if the tool tries to read their notes.
 
@@ -181,6 +187,28 @@ async def test_incomplete_note_data_never_counts_as_unreviewed(gitlab_env, body,
     # Assert
     assert route.call_count == 1
     assert result == EMPTY_QUEUE | {"unchecked": f"{UNCHECKED}\n1\t{WEB_URL}/1\t{reason}"}
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"X-Page": "2"}, id="unexpected-page"),
+        pytest.param({"X-Page": "1", "X-Total-Pages": "2"}, id="total-shows-more-pages"),
+        pytest.param({"Link": f'<{notes_url(1)}?page=2>; rel="next"'}, id="link-shows-more-pages"),
+    ],
+)
+@respx.mock
+async def test_conflicting_pagination_never_confirms_a_match(gitlab_env, headers):
+    """Do not accept an empty next-page header if other metadata contradicts it."""
+    # Arrange
+    respx.post(GRAPHQL).mock(return_value=make_page(make_node(1)))
+    respx.get(notes_url(1)).mock(return_value=httpx.Response(200, json=[], headers={"X-Next-Page": ""} | headers))
+
+    # Act
+    result = await call_tool(TOOL, ARGS)
+
+    # Assert
+    assert result == EMPTY_QUEUE | {"unchecked": f"{UNCHECKED}\n1\t{WEB_URL}/1\tnotes_unavailable"}
 
 
 @pytest.mark.parametrize("more_notes", [False, True])
