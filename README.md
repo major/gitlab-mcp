@@ -23,7 +23,7 @@ Set `GITLAB_MCP_PROFILE` in the server environment before launch. Restart the se
 | Profile | Tool catalog |
 | --- | --- |
 | `full` (default) | All tools, including `get_snippet` and `get_snippet_file`. |
-| `compact` | Replaces snippet reads with `read_snippet`, job reads with `inspect_job`, and pipeline creation with `start_pipeline`; uses batch tools for landing and thread replies. |
+| `compact` | Replaces snippet reads with `read_snippet`, job reads with `inspect_job`, and pipeline creation with `start_pipeline`. Shares the batch tools for landing and thread replies with `full`. |
 
 Empty or unknown profile values are rejected.
 
@@ -31,9 +31,9 @@ The compact `read_snippet` and `inspect_job` tools advertise generic object outp
 
 In compact, `start_pipeline` requires `target="ref"` with `ref` and optional environment `variables`, or `target="merge_request"` with `iid`. A branch pipeline does not satisfy the MR pipeline gate. The expected SHA preflight is not atomic; `validate_only` skips the write. An observed active MR pipeline is refused but this is not a concurrency guarantee. Check GitLab before retrying an unknown or unverified write.
 
-In compact, use `land_merge_requests` with a one-item list for one merge request, or up to 20 items for a batch. Its response is a `results` list with per-item status and landing details, not the scalar landing response available in full. Check both the status and the nested landing result.
+In both profiles, use `land_merge_requests` for one or more merge requests. Pass a one-item list such as `items=[{"iid": 42, "sha": "<full-head-sha>"}]`, or include up to 20 items. The response is a `results` list, not a single landing result. Check each item's `status` and, when present, its nested `landing.result`.
 
-For thread replies or resolutions in compact, use `reply_to_threads` with a one-item list for one thread or up to 20 items for a batch. The response has per-item results rather than the full profile's scalar reply response. Even a singleton adds best-effort per-merge-request post-write summary reads; read failures do not undo writes. `resolve_open_threads` remains available separately.
+In both profiles, use `reply_to_threads` for one or more thread replies or resolutions. Pass a one-item list such as `replies=[{"iid": 42, "thread_id": "<thread-id>", "body": "Thanks for the review."}]`, or include up to 20 items. The response has per-item results rather than a single reply result. Even a one-item call adds best-effort post-write summary reads for each merge request. Read failures do not undo writes. `resolve_open_threads` remains available separately.
 
 ## Authentication 🔐
 
@@ -189,7 +189,7 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `get_snippet_file` | Read bounded UTF-8 snippet file content. |
 | `get_work_item` | Read a project or group work item and selected description content. |
 | `get_work_item_note` | Read a scoped human note body in bounded pages with a full-body hash. |
-| `land_merge_request` | Merge one merge request or cancel its queued merge. |
+| `land_merge_request` (full-only compatibility option) | Merge one merge request or cancel its queued merge. |
 | `land_merge_requests` | Merge or cancel up to 20 merge requests in order. |
 | `list_job_artifacts` | List one page of a job's artifact tree. |
 | `list_labels` | List project and ancestor-group labels or check requested label names. |
@@ -202,7 +202,7 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `list_todos` | List one bounded page of your to-dos. |
 | `list_work_item_notes` | Read a bounded page of human notes and their IDs for a work item. |
 | `post_review_notes` | Validate or post review notes (inline, or loaded from a `body_dir` of front-matter note files), cache bodies and position-only checks in one batch, and preview notes or cached body overrides in server-local Markdown. On a stale head, report what changed and keep the batch for re-validation on the new head. |
-| `reply_to_thread` | Reply to or resolve one merge request review thread. |
+| `reply_to_thread` (full-only compatibility option) | Reply to or resolve one merge request review thread. |
 | `reply_to_threads` | Reply to or resolve up to 20 review threads in order. |
 | `resolve_open_threads` | Resolve open review threads on one merge request. |
 | `retry_ci` | Retry a failed or canceled CI job or pipeline after checking its expected SHA. |
