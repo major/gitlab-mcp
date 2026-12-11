@@ -40,6 +40,7 @@ READ_ONLY_TOOLS = {
     "list_merge_train",
     "list_pipeline_schedules",
     "list_pipelines",
+    "list_re_review_queue",
     "list_snippets",
     "list_todos",
     "list_work_item_notes",
@@ -408,6 +409,7 @@ async def test_write_tools_are_marked_as_writes(tools, name):
         ("resolve_open_threads", {"project", "iid"}, set()),
         ("land_merge_requests", {"project", "items"}, {"mode", "squash", "remove_source_branch"}),
         ("list_initial_review_queue", {"project"}, {"cursor"}),
+        ("list_re_review_queue", {"project"}, {"cursor"}),
         (
             "list_merge_requests",
             set(),

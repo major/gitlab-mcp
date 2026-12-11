@@ -199,6 +199,7 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `list_merge_train` | List active merge train entries. |
 | `list_pipeline_schedules` | List one page of a project's pipeline schedules. |
 | `list_pipelines` | List one page of project, merge request, or schedule pipelines. |
+| `list_re_review_queue` | Find open project merge requests with an author push or reply after your latest review comment. |
 | `list_snippets` | List one page of personal, visible, public, or project snippets. |
 | `list_todos` | List one bounded page of your to-dos. |
 | `list_work_item_notes` | Read a bounded page of human notes and their IDs for a work item. |
