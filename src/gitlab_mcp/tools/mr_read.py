@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import batched
 from typing import Annotated, Any, Literal
@@ -23,6 +24,9 @@ from gitlab_mcp.common import (
     PositiveIid,
     Project,
     bare_id,
+    decode_cursor,
+    encode_cursor,
+    is_int_at_least,
     lower_or_empty,
     page_text,
 )
@@ -32,7 +36,7 @@ from gitlab_mcp.description_sections import (
     focused_description,
     validate_focus_options,
 )
-from gitlab_mcp.errors import ProjectNotFoundError
+from gitlab_mcp.errors import InvalidCursorError, ProjectNotFoundError
 from gitlab_mcp.mr_common import (
     ThreadIndex,
     ThreadRef,
@@ -102,6 +106,22 @@ query($fullPath: ID!, $iid: String!, $after: String) {
         nodes { resolvable resolved notes(first: 1) { count nodes { system } } }
         pageInfo { hasNextPage endCursor }
       }
+    }
+  }
+}
+"""
+
+INITIAL_REVIEW_QUEUE_TOOL = "list_initial_review_queue"
+INITIAL_REVIEW_CANDIDATE_LIMIT = 10
+INITIAL_REVIEW_NOTES_PER_PAGE = 50
+INITIAL_REVIEW_NOTE_BYTE_LIMIT = 2 * 1024 * 1024
+INITIAL_REVIEW_QUEUE_QUERY = """
+query InitialReviewQueue($fullPath: ID!, $first: Int!, $after: String) {
+  currentUser { id }
+  project(fullPath: $fullPath) {
+    mergeRequests(state: opened, sort: CREATED_DESC, first: $first, after: $after) {
+      nodes { iid title author { id username } webUrl draft }
+      pageInfo { hasNextPage endCursor }
     }
   }
 }
@@ -303,6 +323,26 @@ class FeedbackInbox(BaseModel):
     merge_requests: str = Field(description="TSV: web_url, title, and one reason the MR matched.")
     next_cursor: str | None = Field(default=None, exclude_if=lambda v: v is None)
     unchecked_urls: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+
+
+class InitialReviewQueue(BaseModel):
+    """One page of confirmed and unchecked initial review candidates."""
+
+    matches: str = Field(description="TSV with headers iid, title, author, web_url, and draft (true or false).")
+    unchecked: str = Field(description="TSV with headers iid, web_url, and reason for incomplete checks.")
+    next_cursor: str | None = Field(description="Pass back unchanged for the same project, even with no matches.")
+
+
+@dataclass(frozen=True)
+class _ReviewCandidate:
+    """Validated merge request display fields and its author, if identifiable."""
+
+    iid: int
+    title: str
+    username: str | None
+    web_url: str
+    draft: bool
+    author_id: int | None
 
 
 class MergeTrainList(BaseModel):
@@ -719,6 +759,192 @@ async def unresolved_merge_requests(ctx: Context, cursor: str | None = None) -> 
         next_cursor=page["pageInfo"]["endCursor"] if page["pageInfo"]["hasNextPage"] else None,
         unchecked_urls=unchecked,
     )
+
+
+def _initial_review_cursor(project: str, after: str) -> str:
+    """Scope a GitLab continuation to this tool and project."""
+    return encode_cursor({"tool": INITIAL_REVIEW_QUEUE_TOOL, "project": project, "after": after})
+
+
+def _initial_review_after(cursor: str, project: str) -> str:
+    """Unwrap a cursor for this tool and project before contacting GitLab."""
+    try:
+        payload = decode_cursor(cursor, INITIAL_REVIEW_QUEUE_TOOL)
+    except RecursionError:
+        raise InvalidCursorError(INITIAL_REVIEW_QUEUE_TOOL) from None
+    after = payload.get("after")
+    if not isinstance(after, str) or not after.strip() or cursor != _initial_review_cursor(project, after):
+        raise InvalidCursorError(INITIAL_REVIEW_QUEUE_TOOL)
+    return after
+
+
+def _initial_review_user_id(user: object) -> int | None:
+    """Return a valid GraphQL User ID, or None if GitLab did not identify the user."""
+    if not isinstance(user, dict):
+        return None
+    try:
+        return numeric_gid(user.get("id"), {"User"})
+    except ToolError, ValueError:
+        return None
+
+
+def _initial_review_candidate(node: object) -> _ReviewCandidate:
+    """Validate one GraphQL MR node without assuming that its author is visible."""
+    invalid = "GitLab returned an invalid merge request in the initial review queue."
+    if not isinstance(node, dict):
+        raise ToolError(invalid)
+    iid, title, web_url, draft = (node.get(key) for key in ("iid", "title", "webUrl", "draft"))
+    # GraphQL returns IIDs as strings, but the REST endpoint uses the numeric IID.
+    if (
+        not isinstance(iid, str)
+        or re.fullmatch(r"[1-9][0-9]*", iid) is None
+        or not isinstance(title, str)
+        or not isinstance(web_url, str)
+        or not web_url.strip()
+        or not isinstance(draft, bool)
+    ):
+        raise ToolError(invalid)
+    try:
+        rest_iid = int(iid)
+    except ValueError:
+        raise ToolError(invalid) from None
+    author = node.get("author")
+    username = author.get("username") if isinstance(author, dict) else None
+    return _ReviewCandidate(
+        iid=rest_iid,
+        title=title,
+        username=username if isinstance(username, str) and username.strip() else None,
+        web_url=web_url,
+        draft=draft,
+        author_id=_initial_review_user_id(author),
+    )
+
+
+def _initial_review_next(page_info: object, after: str | None) -> str | None:
+    """Require a valid continuation that differs from the requested GraphQL cursor."""
+    invalid = "GitLab returned invalid project pagination for the initial review queue."
+    if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
+        raise ToolError(invalid)
+    end_cursor = page_info.get("endCursor")
+    if end_cursor is not None and not isinstance(end_cursor, str):
+        raise ToolError(invalid)
+    if not page_info["hasNextPage"]:
+        return None
+    if not end_cursor or not end_cursor.strip() or end_cursor == after:
+        raise ToolError(invalid)
+    return end_cursor
+
+
+def _initial_review_page(
+    data: object, project: str, after: str | None
+) -> tuple[int, list[_ReviewCandidate], str | None]:
+    """Validate the whole candidate page and caller before starting any REST note reads."""
+    invalid = "GitLab returned an invalid candidate page for the initial review queue."
+    if not isinstance(data, dict):
+        raise ToolError(invalid)
+    reviewer_id = _initial_review_user_id(data.get("currentUser"))
+    if reviewer_id is None:
+        raise ToolError("Cannot identify the authenticated GitLab user. Check the token.")  # noqa: TRY003
+    project_data = data.get("project")
+    if project_data is None:
+        raise ProjectNotFoundError(project)
+    connection = project_data.get("mergeRequests") if isinstance(project_data, dict) else None
+    if not isinstance(connection, dict):
+        raise ToolError(invalid)
+    nodes = connection.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) > INITIAL_REVIEW_CANDIDATE_LIMIT:
+        raise ToolError(invalid)
+    next_after = _initial_review_next(connection.get("pageInfo"), after)
+    return reviewer_id, [_initial_review_candidate(node) for node in nodes], next_after
+
+
+def _initial_review_note_status(notes: object, reviewer_id: int) -> str | None:
+    """Find a confirmed human note from the reviewer or flag malformed note data."""
+    if not isinstance(notes, list) or len(notes) > INITIAL_REVIEW_NOTES_PER_PAGE:
+        return "invalid_note_data"
+    for note in notes:
+        if not isinstance(note, dict) or not isinstance(note.get("system"), bool):
+            return "invalid_note_data"
+        if note["system"]:
+            continue
+        author = note.get("author")
+        author_id = author.get("id") if isinstance(author, dict) else None
+        if not is_int_at_least(author_id, 1):
+            return "invalid_note_data"
+        if author_id == reviewer_id:
+            return "reviewed"
+    return None
+
+
+async def _initial_review_scan(client: GitLabClient, project: str, iid: int, reviewer_id: int) -> str | None:
+    """Return reviewed, an unchecked reason, or None for a complete scan with no review."""
+    path = f"{mr_rest_path(project, iid)}/notes"
+    for page in range(1, MAX_PAGES + 1):
+        try:
+            notes, next_page = await client.get_bounded_json(
+                path,
+                require_next_page_header=True,
+                max_bytes=INITIAL_REVIEW_NOTE_BYTE_LIMIT,
+                page=page,
+                per_page=INITIAL_REVIEW_NOTES_PER_PAGE,
+                sort="asc",
+                order_by="created_at",
+            )
+        except ToolError:
+            return "notes_unavailable"
+        if next_page is not None and next_page != page + 1:
+            return "invalid_note_pagination"
+        status = _initial_review_note_status(notes, reviewer_id)
+        # Even an empty page can have more notes. Only the explicit last page ends a clean scan.
+        if status is not None or next_page is None:
+            return status
+    return "note_page_limit"
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+async def list_initial_review_queue(
+    ctx: Context,
+    project: Project,
+    cursor: Annotated[str | None, Field(description="Pass next_cursor from an earlier call for this project.")] = None,
+) -> InitialReviewQueue:
+    """List open project MRs that the token's user did not author or comment on, including drafts.
+
+    Like `glab mr list` plus `glab api --paginate` on MR notes. A non-system note from this user counts as a
+    comment, including a diff note or resolved reply. System notes (including approvals and assignments) do not.
+    Results only reflect MRs and notes visible to the token and are not a snapshot across pages.
+
+    Each call checks one page of up to 10 MRs, newest-created first, and reads at most 5 pages of 50
+    notes per MR. `matches` is TSV with iid, title, author, web_url, and draft (true/false).
+    `unchecked` is TSV with iid, web_url, and reason when an MR's author or notes could not be checked.
+    Unchecked MRs are not matches, and note bodies are never returned.
+    Pass `next_cursor` back for this project until it is null, even when a page has no matches.
+    """
+    after = _initial_review_after(cursor, project) if cursor is not None else None
+    client = get_client(ctx)
+    try:
+        data = await client.graphql(
+            INITIAL_REVIEW_QUEUE_QUERY, {"fullPath": project, "first": INITIAL_REVIEW_CANDIDATE_LIMIT, "after": after}
+        )
+    except AttributeError, KeyError, RecursionError, TypeError, ValueError:
+        message = "Could not read the initial review queue from GitLab. Check the project and token."
+        raise ToolError(message) from None
+    reviewer_id, candidates, next_after = _initial_review_page(data, project, after)
+    matches = ["iid\ttitle\tauthor\tweb_url\tdraft"]
+    unchecked = ["iid\tweb_url\treason"]
+    for mr in candidates:
+        if mr.author_id == reviewer_id:
+            continue
+        status = (
+            "author_unavailable"
+            if mr.author_id is None or mr.username is None
+            else await _initial_review_scan(client, project, mr.iid, reviewer_id)
+        )
+        if status is None:
+            matches.append("\t".join(_cell(value) for value in (mr.iid, mr.title, mr.username, mr.web_url, mr.draft)))
+        elif status != "reviewed":
+            unchecked.append(f"{mr.iid}\t{_cell(mr.web_url)}\t{status}")
+    next_cursor = _initial_review_cursor(project, next_after) if next_after is not None else None
+    return InitialReviewQueue(matches="\n".join(matches), unchecked="\n".join(unchecked), next_cursor=next_cursor)
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})

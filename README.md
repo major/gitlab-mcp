@@ -191,6 +191,7 @@ Run `goose session` from a shell with `GITLAB_TOKEN` exported, and optionally `G
 | `get_work_item_note` | Read a scoped human note body in bounded pages with a full-body hash. |
 | `land_merge_request` | Merge one merge request or cancel its queued merge. |
 | `land_merge_requests` | Merge or cancel up to 20 merge requests in order. |
+| `list_initial_review_queue` | Find open project merge requests you did not author or comment on, including drafts, and report unchecked candidates separately. |
 | `list_job_artifacts` | List one page of a job's artifact tree. |
 | `list_labels` | List project and ancestor-group labels or check requested label names. |
 | `list_merge_requests` | List project merge requests with optional filters. |
