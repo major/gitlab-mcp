@@ -1010,16 +1010,20 @@ async def list_re_review_queue(
 ) -> ReReviewQueue:
     """Find open project MRs with an author push or reply after your latest review comment.
 
-    Like `glab mr list` plus `glab api --paginate` on MR discussions and source project events.
+    Like `glab mr list` plus `glab api --paginate` on MR discussions and push event feeds.
     Checks up to 10 MRs per page, newest-created first, including drafts but not your own MRs.
     Any visible non-system note from you counts as a review comment, including resolved or standalone notes.
     A reply must be in a discussion you participated in. A push must be by the author to the exact source
     branch, including forks. Branch creation, edits to old comments, and MR update timestamps do not count.
 
-    Discussion and event reads are bounded to 5 pages each and only reflect data visible to the token.
+    Discussion and event reads only reflect data visible to the token. Reads are limited to 5 pages of 50
+    records for discussions and for each event feed, with a 2 MiB limit per page.
     Push checks require permission to download code from the source project.
+    If the source project feed has more pages after the cap and shows no verified push, check the author's
+    event feed. This adds at most 50 requests per call. The author feed can prove a push but cannot rule one out.
     GitLab keeps push events for about 3 years. `unchecked` reports incomplete checks without a proven match.
-    `matches` fills in only proven activity; an empty cell does not rule out activity. No note bodies are returned.
+    `matches` fills in only proven activity; an empty cell does not rule out activity. No note bodies or raw events
+    are returned.
     Follow `next_cursor` for this project until it is null, even on pages without matches.
     """
     client, reviewer_id, candidates, next_cursor = await _load_review_queue_page(
