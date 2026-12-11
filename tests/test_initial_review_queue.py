@@ -195,6 +195,7 @@ async def test_incomplete_note_data_never_counts_as_unreviewed(gitlab_env, body,
         pytest.param({"X-Page": "2"}, id="unexpected-page"),
         pytest.param({"X-Page": "1", "X-Total-Pages": "2"}, id="total-shows-more-pages"),
         pytest.param({"Link": f'<{notes_url(1)}?page=2>; rel="next"'}, id="link-shows-more-pages"),
+        pytest.param({"Link": f'<{notes_url(1)}?page=2>; rel="NEXT alternate"'}, id="link-with-multiple-relations"),
     ],
 )
 @respx.mock

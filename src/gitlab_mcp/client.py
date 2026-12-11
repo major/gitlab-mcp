@@ -155,8 +155,8 @@ def _validate_offset_pagination(response: httpx.Response, page: int, next_page: 
         expected_next = page + 1 if page < total_pages else None
         if next_page != expected_next:
             raise ToolError(message)
-    # A Link can disprove completion, but its URL is never used to fetch a page.
-    if next_page is None and response.links.get("next", {}).get("rel") == "next":
+    # Link relations can list multiple tokens. Check them without using any URLs.
+    if next_page is None and any("next" in link.get("rel", "").casefold().split() for link in response.links.values()):
         raise ToolError(message)
 
 
