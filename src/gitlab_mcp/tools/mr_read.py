@@ -48,6 +48,7 @@ from gitlab_mcp.mr_common import (
     needs_mr_pipeline,
     position_fields,
 )
+from gitlab_mcp.re_review import ReviewTarget, SourceBranch, check_re_review
 lazy from gitlab_mcp.client import GitLabClient
 
 # One request per page. `open_threads` is computed from the two counts.
@@ -112,7 +113,8 @@ query($fullPath: ID!, $iid: String!, $after: String) {
 """
 
 INITIAL_REVIEW_QUEUE_TOOL = "list_initial_review_queue"
-INITIAL_REVIEW_CANDIDATE_LIMIT = 10
+RE_REVIEW_QUEUE_TOOL = "list_re_review_queue"
+REVIEW_QUEUE_CANDIDATE_LIMIT = 10
 INITIAL_REVIEW_NOTES_PER_PAGE = 50
 INITIAL_REVIEW_NOTE_BYTE_LIMIT = 2 * 1024 * 1024
 INITIAL_REVIEW_QUEUE_QUERY = """
@@ -121,6 +123,21 @@ query InitialReviewQueue($fullPath: ID!, $first: Int!, $after: String) {
   project(fullPath: $fullPath) {
     mergeRequests(state: opened, sort: CREATED_DESC, first: $first, after: $after) {
       nodes { iid title author { id username } webUrl draft }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+RE_REVIEW_QUEUE_QUERY = """
+query ReReviewQueue($fullPath: ID!, $first: Int!, $after: String) {
+  currentUser { id }
+  project(fullPath: $fullPath) {
+    mergeRequests(state: opened, sort: CREATED_DESC, first: $first, after: $after) {
+      nodes {
+        iid title author { id username } webUrl draft sourceProjectId sourceBranch
+        sourceProject { userPermissions { downloadCode } }
+      }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -333,6 +350,19 @@ class InitialReviewQueue(BaseModel):
     next_cursor: str | None = Field(description="Pass back unchanged for the same project, even with no matches.")
 
 
+class ReReviewQueue(BaseModel):
+    """One page of confirmed and unchecked re-review candidates."""
+
+    matches: str = Field(
+        description=(
+            "TSV with headers iid, title, author, web_url, draft, author_push_at, author_reply_at, "
+            "and author_reply_url. Only proven activity after the review is filled in."
+        ),
+    )
+    unchecked: str = Field(description="TSV with headers iid, web_url, and reason for incomplete checks.")
+    next_cursor: str | None = Field(description="Pass back unchanged for the same project, even with no matches.")
+
+
 @dataclass(frozen=True)
 class _ReviewCandidate:
     """Validated merge request display fields and its author, if identifiable."""
@@ -343,6 +373,7 @@ class _ReviewCandidate:
     web_url: str
     draft: bool
     author_id: int | None
+    source: SourceBranch | None
 
 
 class MergeTrainList(BaseModel):
@@ -761,24 +792,24 @@ async def unresolved_merge_requests(ctx: Context, cursor: str | None = None) -> 
     )
 
 
-def _initial_review_cursor(project: str, after: str) -> str:
+def _review_queue_cursor(tool: str, project: str, after: str) -> str:
     """Scope a GitLab continuation to this tool and project."""
-    return encode_cursor({"tool": INITIAL_REVIEW_QUEUE_TOOL, "project": project, "after": after})
+    return encode_cursor({"tool": tool, "project": project, "after": after})
 
 
-def _initial_review_after(cursor: str, project: str) -> str:
+def _review_queue_after(tool: str, cursor: str, project: str) -> str:
     """Unwrap a cursor for this tool and project before contacting GitLab."""
     try:
-        payload = decode_cursor(cursor, INITIAL_REVIEW_QUEUE_TOOL)
+        payload = decode_cursor(cursor, tool)
     except RecursionError:
-        raise InvalidCursorError(INITIAL_REVIEW_QUEUE_TOOL) from None
+        raise InvalidCursorError(tool) from None
     after = payload.get("after")
-    if not isinstance(after, str) or not after.strip() or cursor != _initial_review_cursor(project, after):
-        raise InvalidCursorError(INITIAL_REVIEW_QUEUE_TOOL)
+    if not isinstance(after, str) or not after.strip() or cursor != _review_queue_cursor(tool, project, after):
+        raise InvalidCursorError(tool)
     return after
 
 
-def _initial_review_user_id(user: object) -> int | None:
+def _review_queue_user_id(user: object) -> int | None:
     """Return a valid GraphQL User ID, or None if GitLab did not identify the user."""
     if not isinstance(user, dict):
         return None
@@ -788,9 +819,20 @@ def _initial_review_user_id(user: object) -> int | None:
         return None
 
 
-def _initial_review_candidate(node: object) -> _ReviewCandidate:
+def _review_queue_source(node: dict[str, Any]) -> SourceBranch | None:
+    """Read valid source coordinates and require explicit source repository visibility."""
+    project_id, branch = node.get("sourceProjectId"), node.get("sourceBranch")
+    if type(project_id) is not int or project_id < 1 or not isinstance(branch, str) or not branch.strip():
+        return None
+    project_data = node.get("sourceProject")
+    permissions = project_data.get("userPermissions") if isinstance(project_data, dict) else None
+    can_download_code = isinstance(permissions, dict) and permissions.get("downloadCode") is True
+    return SourceBranch(project_id, branch, can_download_code)
+
+
+def _review_queue_candidate(node: object, queue: str) -> _ReviewCandidate:
     """Validate one GraphQL MR node without assuming that its author is visible."""
-    invalid = "GitLab returned an invalid merge request in the initial review queue."
+    invalid = f"GitLab returned an invalid merge request in the {queue}."
     if not isinstance(node, dict):
         raise ToolError(invalid)
     iid, title, web_url, draft = (node.get(key) for key in ("iid", "title", "webUrl", "draft"))
@@ -816,13 +858,14 @@ def _initial_review_candidate(node: object) -> _ReviewCandidate:
         username=username if isinstance(username, str) and username.strip() else None,
         web_url=web_url,
         draft=draft,
-        author_id=_initial_review_user_id(author),
+        author_id=_review_queue_user_id(author),
+        source=_review_queue_source(node),
     )
 
 
-def _initial_review_next(page_info: object, after: str | None) -> str | None:
+def _review_queue_next(page_info: object, after: str | None, queue: str) -> str | None:
     """Require a valid continuation that differs from the requested GraphQL cursor."""
-    invalid = "GitLab returned invalid project pagination for the initial review queue."
+    invalid = f"GitLab returned invalid project pagination for the {queue}."
     if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
         raise ToolError(invalid)
     end_cursor = page_info.get("endCursor")
@@ -835,14 +878,14 @@ def _initial_review_next(page_info: object, after: str | None) -> str | None:
     return end_cursor
 
 
-def _initial_review_page(
-    data: object, project: str, after: str | None
+def _review_queue_page(
+    data: object, project: str, after: str | None, queue: str
 ) -> tuple[int, list[_ReviewCandidate], str | None]:
     """Validate the whole candidate page and caller before starting any REST note reads."""
-    invalid = "GitLab returned an invalid candidate page for the initial review queue."
+    invalid = f"GitLab returned an invalid candidate page for the {queue}."
     if not isinstance(data, dict):
         raise ToolError(invalid)
-    reviewer_id = _initial_review_user_id(data.get("currentUser"))
+    reviewer_id = _review_queue_user_id(data.get("currentUser"))
     if reviewer_id is None:
         raise ToolError("Cannot identify the authenticated GitLab user. Check the token.")  # noqa: TRY003
     project_data = data.get("project")
@@ -852,10 +895,30 @@ def _initial_review_page(
     if not isinstance(connection, dict):
         raise ToolError(invalid)
     nodes = connection.get("nodes")
-    if not isinstance(nodes, list) or len(nodes) > INITIAL_REVIEW_CANDIDATE_LIMIT:
+    if not isinstance(nodes, list) or len(nodes) > REVIEW_QUEUE_CANDIDATE_LIMIT:
         raise ToolError(invalid)
-    next_after = _initial_review_next(connection.get("pageInfo"), after)
-    return reviewer_id, [_initial_review_candidate(node) for node in nodes], next_after
+    next_after = _review_queue_next(connection.get("pageInfo"), after, queue)
+    return reviewer_id, [_review_queue_candidate(node, queue) for node in nodes], next_after
+
+
+async def _load_review_queue_page(
+    ctx: Context, project: str, cursor: str | None, tool: str
+) -> tuple[GitLabClient, int, list[_ReviewCandidate], str | None]:
+    """Load one candidate page and its tool-specific continuation."""
+    after = _review_queue_after(tool, cursor, project) if cursor is not None else None
+    client = get_client(ctx)
+    if tool == INITIAL_REVIEW_QUEUE_TOOL:
+        queue, query = "initial review queue", INITIAL_REVIEW_QUEUE_QUERY
+    else:
+        queue, query = "re-review queue", RE_REVIEW_QUEUE_QUERY
+    try:
+        data = await client.graphql(query, {"fullPath": project, "first": REVIEW_QUEUE_CANDIDATE_LIMIT, "after": after})
+    except AttributeError, KeyError, RecursionError, TypeError, ValueError:
+        message = f"Could not read the {queue} from GitLab. Check the project and token."
+        raise ToolError(message) from None
+    reviewer_id, candidates, next_after = _review_queue_page(data, project, after, queue)
+    next_cursor = _review_queue_cursor(tool, project, next_after) if next_after is not None else None
+    return client, reviewer_id, candidates, next_cursor
 
 
 def _initial_review_note_status(notes: object, reviewer_id: int) -> str | None:
@@ -919,16 +982,9 @@ async def list_initial_review_queue(
     Unchecked MRs are not matches, and note bodies are never returned.
     Pass `next_cursor` back for this project until it is null, even when a page has no matches.
     """
-    after = _initial_review_after(cursor, project) if cursor is not None else None
-    client = get_client(ctx)
-    try:
-        data = await client.graphql(
-            INITIAL_REVIEW_QUEUE_QUERY, {"fullPath": project, "first": INITIAL_REVIEW_CANDIDATE_LIMIT, "after": after}
-        )
-    except AttributeError, KeyError, RecursionError, TypeError, ValueError:
-        message = "Could not read the initial review queue from GitLab. Check the project and token."
-        raise ToolError(message) from None
-    reviewer_id, candidates, next_after = _initial_review_page(data, project, after)
+    client, reviewer_id, candidates, next_cursor = await _load_review_queue_page(
+        ctx, project, cursor, INITIAL_REVIEW_QUEUE_TOOL
+    )
     matches = ["iid\ttitle\tauthor\tweb_url\tdraft"]
     unchecked = ["iid\tweb_url\treason"]
     for mr in candidates:
@@ -943,8 +999,57 @@ async def list_initial_review_queue(
             matches.append("\t".join(_cell(value) for value in (mr.iid, mr.title, mr.username, mr.web_url, mr.draft)))
         elif status != "reviewed":
             unchecked.append(f"{mr.iid}\t{_cell(mr.web_url)}\t{status}")
-    next_cursor = _initial_review_cursor(project, next_after) if next_after is not None else None
     return InitialReviewQueue(matches="\n".join(matches), unchecked="\n".join(unchecked), next_cursor=next_cursor)
+
+
+@mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+async def list_re_review_queue(
+    ctx: Context,
+    project: Project,
+    cursor: Annotated[str | None, Field(description="Pass next_cursor from an earlier call for this project.")] = None,
+) -> ReReviewQueue:
+    """Find open project MRs with an author push or reply after your latest review comment.
+
+    Like `glab mr list` plus `glab api --paginate` on MR discussions and source project events.
+    Checks up to 10 MRs per page, newest-created first, including drafts but not your own MRs.
+    Any visible non-system note from you counts as a review comment, including resolved or standalone notes.
+    A reply must be in a discussion you participated in. A push must be by the author to the exact source
+    branch, including forks. Branch creation, edits to old comments, and MR update timestamps do not count.
+
+    Discussion and event reads are bounded to 5 pages each and only reflect data visible to the token.
+    Push checks require permission to download code from the source project.
+    GitLab keeps push events for about 3 years. `unchecked` reports incomplete checks without a proven match.
+    `matches` fills in only proven activity; an empty cell does not rule out activity. No note bodies are returned.
+    Follow `next_cursor` for this project until it is null, even on pages without matches.
+    """
+    client, reviewer_id, candidates, next_cursor = await _load_review_queue_page(
+        ctx, project, cursor, RE_REVIEW_QUEUE_TOOL
+    )
+    matches = ["iid\ttitle\tauthor\tweb_url\tdraft\tauthor_push_at\tauthor_reply_at\tauthor_reply_url"]
+    unchecked = ["iid\tweb_url\treason"]
+    for mr in candidates:
+        if mr.author_id == reviewer_id:
+            continue
+        if mr.author_id is None or mr.username is None:
+            unchecked.append(f"{mr.iid}\t{_cell(mr.web_url)}\tauthor_unavailable")
+            continue
+        evidence = await check_re_review(client, ReviewTarget(project, mr.iid, mr.author_id, mr.source), reviewer_id)
+        if evidence.unchecked_reason is not None:
+            unchecked.append(f"{mr.iid}\t{_cell(mr.web_url)}\t{evidence.unchecked_reason}")
+        elif evidence.push_at is not None or evidence.reply_at is not None:
+            reply_url = f"{mr.web_url}#note_{evidence.reply_note_id}" if evidence.reply_note_id is not None else None
+            values = (
+                mr.iid,
+                mr.title,
+                mr.username,
+                mr.web_url,
+                mr.draft,
+                evidence.push_at,
+                evidence.reply_at,
+                reply_url,
+            )
+            matches.append("\t".join(_cell(value) for value in values))
+    return ReReviewQueue(matches="\n".join(matches), unchecked="\n".join(unchecked), next_cursor=next_cursor)
 
 
 @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
