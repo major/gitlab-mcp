@@ -273,12 +273,15 @@ class GitLabClient:
         path: str,
         *,
         max_bytes: int = 131072,
+        require_next_page_header: bool = False,
         **params: Any,
     ) -> tuple[Any, int | None]:
         """Stream a bounded JSON response and return its body and next-page number.
 
         Compression is disabled and rejected if the server ignores the request,
         so the byte cap also bounds the bytes passed to the JSON parser.
+        When `require_next_page_header` is true, only an explicit empty
+        `X-Next-Page` header confirms the last page. Otherwise, absence also means None.
 
         Raises:
             ValueError: When `max_bytes` is not positive.
@@ -292,7 +295,9 @@ class GitLabClient:
         try:
             # The deadline bounds async opening and reading, but cannot interrupt synchronous JSON parsing.
             async with asyncio.timeout(self.settings.timeout):
-                return await self._read_bounded_json(path, max_bytes, params)
+                return await self._read_bounded_json(
+                    path, max_bytes, params, require_next_page_header=require_next_page_header
+                )
         except httpx.HTTPError as exc:
             raise GitLabConnectionError(self.settings.url, exc) from exc
         except TimeoutError as exc:
@@ -304,6 +309,8 @@ class GitLabClient:
         path: str,
         max_bytes: int,
         params: dict[str, Any],
+        *,
+        require_next_page_header: bool,
     ) -> tuple[Any, int | None]:
         """Open a streamed JSON GET, validate its headers, and read a capped body."""
         async with self._http.stream(
@@ -325,7 +332,10 @@ class GitLabClient:
             data = await _read_capped(response, max_bytes)
             if len(data) > max_bytes:
                 raise ToolError(f"GitLab response for {path} exceeds the {max_bytes}-byte limit.")  # noqa: TRY003
-            next_page = _parse_next_page(response.headers.get("X-Next-Page"))
+            next_page_header = response.headers.get("X-Next-Page")
+            if require_next_page_header and next_page_header is None:
+                raise ToolError("GitLab did not return the required X-Next-Page header.")  # noqa: TRY003
+            next_page = _parse_next_page(next_page_header)
             try:
                 body = json.loads(data)
             except (ValueError, RecursionError) as exc:
