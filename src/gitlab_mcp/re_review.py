@@ -205,21 +205,13 @@ def _verified_push(event: object, source: SourceBranch, author_id: int, cutoff: 
     return timestamp
 
 
-async def _read_push_events(
-    client: GitLabClient, source: SourceBranch | None, author_id: int, cutoff: _Timestamp
+async def _scan_push_events(
+    pages: AsyncIterator[list[object]], source: SourceBranch, author_id: int, cutoff: _Timestamp
 ) -> tuple[_Timestamp | None, str | None]:
-    """Scan the source project feed for the newest verified push and any coverage gap."""
-    if source is None:
-        return None, "source_branch_unavailable"
-    # GitLab can return a successful feed while hiding push rows from users without this permission.
-    if not source.can_download_code:
-        return None, "push_events_unavailable"
+    """Return the newest verified push seen and any reason the scan was incomplete."""
     latest = reason = None
-    # `after` is exclusive and date-only, so include the whole UTC day of the review.
-    after = max(cutoff.utc_second.date(), date.min + _DAY) - _DAY
-    path = f"/projects/{source.project_id}/events"
     try:
-        async for page in _history_pages(client, path, "push_events", action="pushed", after=after.isoformat()):
+        async for page in pages:
             # GitLab orders events by ID. A later page can have a newer timestamp.
             for event in page:
                 try:
@@ -231,8 +223,34 @@ async def _read_push_events(
                     latest = push
     except _IncompleteHistoryError as exc:
         reason = str(exc)
+    return latest, reason
+
+
+async def _read_push_events(
+    client: GitLabClient, source: SourceBranch | None, author_id: int, cutoff: _Timestamp
+) -> tuple[_Timestamp | None, str | None]:
+    """Check the source project feed and look for author feed proof if the project scan hits its cap."""
+    if source is None:
+        return None, "source_branch_unavailable"
+    # GitLab can return a successful feed while hiding push rows from users without this permission.
+    if not source.can_download_code:
+        return None, "push_events_unavailable"
+    review_day = cutoff.utc_second.date()
+    # `after` is exclusive and date-only, so include the whole UTC day of the review.
+    after = max(review_day, date.min + _DAY) - _DAY
+    project_pages = _history_pages(
+        client, f"/projects/{source.project_id}/events", "push_events", action="pushed", after=after.isoformat()
+    )
+    latest, reason = await _scan_push_events(project_pages, source, author_id, cutoff)
     if reason is None and cutoff.utc_second <= datetime.now(UTC) - _EVENT_RETENTION:
         reason = "push_history_expired"
+    if latest is None and reason == "push_events_page_limit":
+        # Pad the exclusive date filter for the instance time zone. Omit it if the date would underflow.
+        padding = 2 * _DAY
+        params = {"after": (review_day - padding).isoformat()} if review_day >= date.min + padding else {}
+        author_pages = _history_pages(client, f"/users/{author_id}/events", "push_events", action="pushed", **params)
+        # The author feed can prove a push, but it cannot resolve the project feed's coverage gap.
+        latest, _ = await _scan_push_events(author_pages, source, author_id, cutoff)
     return latest, reason
 
 
